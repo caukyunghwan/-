@@ -19,7 +19,6 @@ import numpy as np
 
 
 def _raw_features(X):
-    """원본 X에서 선택된 8개 피처 생성 (아직 표준화하지 않음)."""
     #피처 선택과정에서 전진학습이라는 지피티가 알려준 방식을 활용함.
     X = np.asarray(X, dtype=np.float64)
 
@@ -28,7 +27,6 @@ def _raw_features(X):
     x3 = X[:, 2]
     x4 = X[:, 3]
     x6 = X[:, 5]
-    x8 = X[:, 7]
 
     feats = [
         np.sin(1.3*x1),
