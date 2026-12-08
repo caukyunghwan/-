@@ -1,0 +1,113 @@
+"""전처리 (numpy만). submission.py 안에도 같은 코드가 들어 있다 (학습·예측이 같은 처리를 해야 하므로).
+
+흐름: 잉크맵(1-X) -> 3x3 미디언(솔트앤페퍼 제거) -> 무게중심·회전반경(rg)으로
+위치·크기 정규화 -> S x S 로 쌍선형 샘플링.
+
+왜 이렇게 하나
+  - 원본은 1=흰 배경, 0=검은 획. 계산하기 쉽게 뒤집어서 "잉크=1, 배경=0" 으로 쓴다.
+  - far 데이터는 위치·크기가 크게 흔들리고 노이즈가 강하다. 이걸 모델이 배우게 하기보다
+    입력 단계에서 없애 버리면 모델은 "글자 모양" 만 보면 된다.
+  - 회전은 일부러 정규화하지 않았다. 글자 방향 자체가 클래스 정보일 수 있어서다.
+    회전은 증강(aug.py)과 TTA(submission.py)로 대응한다.
+"""
+import numpy as np
+
+
+def median3(img):
+    """img [N,H,W] -> 3x3 미디언 (가장자리 복제). 9개 값의 미디언을 min/max 비교망으로 계산.
+
+    미디언 필터: 각 픽셀을 주변 3x3 = 9개 값의 중앙값으로 바꾼다.
+      - 솔트앤페퍼 노이즈는 "주변과 동떨어진 점 하나" 라서 중앙값을 취하면 사라진다.
+      - 평균 필터와 달리 획의 경계를 흐리게 만들지 않는다.
+    속도: np.median 은 느려서, 9개 값을 정렬하는 "비교망"(min/max 짝 19번)으로 중앙값만 뽑는다.
+          np.median 과 결과가 완전히 같은지 확인함 (차이 0.0).
+    """
+    N, H, W = img.shape
+    p = np.pad(img, ((0, 0), (1, 1), (1, 1)), mode="edge")             # 가장자리는 바깥 값을 복제
+    v = [p[:, i:i + H, j:j + W] for i in range(3) for j in range(3)]   # 9방향으로 한 칸씩 민 이미지 9장
+
+    def s(a, b):  # v[a] <= v[b] 가 되도록 두 값을 맞바꿈 (원소별)
+        v[a], v[b] = np.minimum(v[a], v[b]), np.maximum(v[a], v[b])
+    # 9개 값의 중앙값을 v[4] 에 모으는 고정된 비교 순서 (알려진 median-of-9 비교망)
+    for a, b in ((1, 2), (4, 5), (7, 8), (0, 1), (3, 4), (6, 7), (1, 2), (4, 5), (7, 8),
+                 (0, 3), (5, 8), (4, 7), (3, 6), (1, 4), (2, 5), (4, 7), (4, 2), (6, 4), (4, 2)):
+        s(a, b)
+    return v[4]
+
+
+def bilinear(img, sy, sx):
+    """img [N,H,W], sy/sx [N,S,S] 원본 좌표 -> [N,S,S]. 범위 밖은 0.
+
+    쌍선형 보간: 출력 픽셀마다 "원본의 어느 좌표(소수점)에서 값을 가져올지" (sy, sx) 를 받아,
+    그 주변 네 픽셀 a(왼위) b(오위) c(왼아래) d(오아래)를 거리 비율로 섞는다.
+      top    = a + (b - a)·fx          (위쪽 두 점을 가로로 섞음)
+      bottom = c + (d - c)·fx          (아래쪽 두 점)
+      결과   = top + (bottom - top)·fy (위아래를 세로로 섞음)
+    회전·확대·이동 같은 모든 기하 변환은 "좌표 (sy, sx) 를 어떻게 정하느냐" 로만 표현된다.
+    """
+    N, H, W = img.shape
+    pad = np.zeros((N, H + 2, W + 2), np.float32)   # 바깥 한 줄을 0(배경)으로 둘러쌈
+    pad[:, 1:-1, 1:-1] = img
+    flat = pad.reshape(-1)                            # 1차원으로 펴서 한 번에 인덱싱 (빠름)
+    sy = np.clip(sy + 1, 0, H + 0.999); sx = np.clip(sx + 1, 0, W + 0.999)  # 밖은 0 테두리로
+    y0 = sy.astype(np.int32); x0 = sx.astype(np.int32)          # 왼위 픽셀의 정수 좌표
+    fy = (sy - y0).astype(np.float32); fx = (sx - x0).astype(np.float32)  # 소수 부분 = 섞는 비율
+    base = (np.arange(N, dtype=np.int64) * ((H + 2) * (W + 2)))[:, None, None] + y0 * (W + 2) + x0
+    a = flat[base]; b = flat[base + 1]; c = flat[base + W + 2]; d = flat[base + W + 3]
+    top = a + (b - a) * fx
+    return top + (c + (d - c) * fx - top) * fy
+
+
+def moments(ink, trim=3.0):
+    """무게중심(cy,cx)과 회전반경 rg. 먼 곳의 잔여 노이즈를 빼려고 2번 반복.
+
+    - 무게중심: 잉크 양을 무게로 한 좌표 평균 → 글자의 "가운데".
+    - 회전반경 rg: 무게중심에서의 거리 제곱을 잉크 무게로 평균한 값의 제곱근 → 글자의 "크기".
+      bounding box 와 달리 회전해도 거의 변하지 않고, 노이즈 점 하나에 크게 흔들리지 않는다.
+    - 무게 w: 잉크 값 0.2 이하는 0, 0.8 이상은 1 로 잘라 희미한 얼룩의 영향을 줄인다.
+    - 2번째 반복에서는 무게중심에서 trim·rg(=3·rg) 보다 먼 점을 빼고 다시 계산한다
+      (미디언 뒤에도 남은 먼 노이즈 점이 무게중심을 끌어가지 않게).
+    """
+    N, H, W = ink.shape
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    w = np.clip((ink - 0.2) / 0.6, 0, 1)
+    mask = np.ones_like(w)
+    for _ in range(2):
+        ww = w * mask
+        m = ww.sum((1, 2)) + 1e-6                     # 총 잉크 양 (0 으로 나누기 방지 1e-6)
+        cy = (ww * yy).sum((1, 2)) / m
+        cx = (ww * xx).sum((1, 2)) / m
+        d2 = (yy - cy[:, None, None]) ** 2 + (xx - cx[:, None, None]) ** 2
+        rg = np.sqrt((ww * d2).sum((1, 2)) / m) + 1e-3
+        mask = (d2 <= (trim * rg[:, None, None]) ** 2).astype(np.float32)
+    return cy, cx, rg
+
+
+def normalize(ink, S=32, R=7.0):
+    """ink [N,64,64] (잉크=1) -> [N,S,S]. 회전반경 rg 가 출력에서 R 픽셀이 되게 맞춤.
+
+    출력 S×S 격자의 각 점 (가운데 기준 좌표 g) 을 원본 좌표로 옮긴다:
+        원본 좌표 = 무게중심 + g · (rg / R)
+    → 글자 가운데가 출력 가운데에 오고, 글자 크기(rg)가 항상 R 픽셀이 된다.
+    최종 모델은 S=32, R=6.5 (train 에서 글자 끝이 rg 의 2.31배 이내(99%) → 6.5×2.31 ≈ 15픽셀 < 16).
+    """
+    cy, cx, rg = moments(ink)
+    k = (rg / R)[:, None, None]                        # 출력 1픽셀 = 원본 몇 픽셀인지
+    g = (np.arange(S, dtype=np.float32) - (S - 1) / 2)  # 출력 격자의 가운데 기준 좌표 (-15.5 ~ 15.5)
+    sy = cy[:, None, None] + g[None, :, None] * k
+    sx = cx[:, None, None] + g[None, None, :] * k
+    sy = np.broadcast_to(sy, (len(ink), S, S)); sx = np.broadcast_to(sx, (len(ink), S, S))
+    return bilinear(ink, sy, sx)
+
+
+def preprocess(X, S=32, R=7.0, chunk=2000):
+    """X [N,4096] (1=흰 배경) -> [N,S,S] float32 (잉크=1).
+
+    메모리를 아끼려고 2000장씩 나눠 처리한다. 학습·예측 모두 R=6.5 를 넘겨서 쓴다 (기본값 7.0 은 안 쓰임).
+    """
+    X = np.asarray(X, np.float32).reshape(-1, 64, 64)
+    out = []
+    for s in range(0, len(X), chunk):
+        ink = median3(1.0 - X[s:s + chunk])
+        out.append(normalize(ink, S, R))
+    return np.concatenate(out, 0)
