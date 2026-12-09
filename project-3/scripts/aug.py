@@ -31,6 +31,69 @@ def _minf(a):
     return np.min([p[:, i:i + H, j:j + W] for i in range(3) for j in range(3)], 0)
 
 
+_YY, _XX = np.mgrid[0:64, 0:64].astype(np.float32)
+
+
+def draw_segments(img, p0, p1, width):
+    """img [N,64,64] 에 선분 p0→p1 (각 [N,2], (y,x) 좌표) 을 두께 width [N] 로 그린다 (잉크=1).
+
+    각 픽셀에서 선분까지의 가장 가까운 거리를 구해, 두께의 절반보다 가까우면 잉크로 칠한다
+    (경계 0.5픽셀은 부드럽게). 공지의 "작은 획"·"대각선" 흉내에 쓴다.
+    """
+    d = p1 - p0
+    L2 = (d ** 2).sum(1) + 1e-6
+    t = ((_YY[None] - p0[:, 0, None, None]) * d[:, 0, None, None]
+         + (_XX[None] - p0[:, 1, None, None]) * d[:, 1, None, None]) / L2[:, None, None]
+    t = np.clip(t, 0, 1)                                   # 선분 위에서 가장 가까운 점의 위치 (0~1)
+    py = p0[:, 0, None, None] + t * d[:, 0, None, None]; px = p0[:, 1, None, None] + t * d[:, 1, None, None]
+    dist = np.sqrt((_YY[None] - py) ** 2 + (_XX[None] - px) ** 2)
+    stroke = np.clip(width[:, None, None] / 2 + 0.5 - dist, 0, 1)
+    return np.maximum(img, stroke)
+
+
+def add_strokes(out, rng, p, n=3):
+    """공지 '기존 문자와 무관한 작은 획': 짧은 선분(길이 4~16px, 두께 1~3px)을 최대 n 개, 각각 확률 p 로."""
+    N = len(out)
+    for _ in range(n):
+        m = rng.random(N) < p
+        p0 = rng.uniform(2, 62, (N, 2)); ang = rng.uniform(0, 2 * np.pi, N); L = rng.uniform(4, 16, N)
+        p1 = p0 + np.stack([np.sin(ang), np.cos(ang)], 1) * L[:, None]
+        out = np.where(m[:, None, None], draw_segments(out, p0, p1, rng.uniform(1, 3, N)), out)
+    return out
+
+
+def add_diagonal(out, rng, p):
+    """공지 '일부 데이터에 대각선': 이미지를 가로지르는 긴 선 1개 (확률 p, 두께 1~3px, 방향 무작위)."""
+    N = len(out)
+    m = rng.random(N) < p
+    a = rng.uniform(-10, 24, N); b = rng.uniform(40, 74, N)
+    flip = rng.random(N) < 0.5                             # ↘ 방향과 ↗ 방향 반반
+    p0 = np.stack([a, np.where(flip, b, a)], 1); p1 = np.stack([b, np.where(flip, a, b)], 1)
+    return np.where(m[:, None, None], draw_segments(out, p0, p1, rng.uniform(1, 3, N)), out)
+
+
+def crop_shift(out, rng, p, lo, hi):
+    """공지 '약간의 글자 잘림': 확률 p 로 글자를 가장자리 쪽으로 밀어, 글자 반경(약 2.2·rg)의
+    lo~hi 비율만큼이 프레임 밖으로 나가게 한다."""
+    from prep import moments
+    N = len(out)
+    m = rng.random(N) < p
+    if not m.any():
+        return out
+    sel = out[m]
+    cy, cx, rg = moments(sel)
+    k = len(sel)
+    ang = rng.uniform(0, 2 * np.pi, k)
+    reach = 2.2 * rg
+    target = 31.5 + (31.5 - reach * (1 - rng.uniform(lo, hi, k))) * np.stack([np.sin(ang), np.cos(ang)], 0)  # 새 중심
+    dy = target[0] - cy; dx = target[1] - cx
+    g = np.arange(64, dtype=np.float32)
+    sy = np.broadcast_to(g[None, :, None] - dy[:, None, None], (k, 64, 64)).astype(np.float32)
+    sx = np.broadcast_to(g[None, None, :] - dx[:, None, None], (k, 64, 64)).astype(np.float32)
+    out = out.copy(); out[m] = bilinear(sel, sy, sx)
+    return out
+
+
 def augment(ink, rng, cfg):
     """ink [N,64,64] -> 무작위 변형한 [N,64,64]. 이미지마다 변형 값이 다르다."""
     N = len(ink)
@@ -66,6 +129,13 @@ def augment(ink, rng, cfg):
     d = r < cfg["p_dilate"]; e = (r >= cfg["p_dilate"]) & (r < cfg["p_dilate"] + cfg["p_erode"])
     if d.any(): out[d] = _maxf(out[d])
     if e.any(): out[e] = _minf(out[e])
+    # 4-b) 공지(2026-12-09) 변경점 흉내: 잘림·작은 획·대각선. 설정이 없으면(예전 실험) 건너뜀 → 예전 결과 그대로 재현
+    if cfg.get("p_crop", 0) > 0:
+        out = crop_shift(out, rng, cfg["p_crop"], cfg.get("crop_lo", 0.1), cfg.get("crop_hi", 0.4))
+    if cfg.get("p_strokes", 0) > 0:
+        out = add_strokes(out, rng, cfg["p_strokes"])
+    if cfg.get("p_diag", 0) > 0:
+        out = add_diagonal(out, rng, cfg["p_diag"])
     # 5) 솔트앤페퍼 노이즈 다시 뿌리기: 이미지마다 밀도 0~noise, 절반은 검은 점(잉크), 절반은 흰 점(구멍)
     dens = rng.uniform(0, cfg["noise"], N)[:, None, None]
     u = rng.random(out.shape)
@@ -74,7 +144,7 @@ def augment(ink, rng, cfg):
     return out
 
 
-def augment_and_prep(ink, rng, cfg, S, R, workers=12, chunk=500):
+def augment_and_prep(ink, rng, cfg, S, R, workers=12, chunk=500, robust=False, med=1):
     """청크로 나눠 스레드 병렬 처리 (free-threaded 파이썬에서 실제 병렬).
 
     증강 → 미디언 → 정규화 를 500장씩 12개 스레드로 동시에 처리 (1에폭 9,900장에 약 9초).
@@ -85,6 +155,9 @@ def augment_and_prep(ink, rng, cfg, S, R, workers=12, chunk=500):
 
     def job(k):
         r = np.random.default_rng(seeds[k]); part = ink[k * chunk:(k + 1) * chunk]
-        return normalize(median3(augment(part, r, cfg)), S, R)
+        a = augment(part, r, cfg)
+        for _ in range(med):
+            a = median3(a)
+        return normalize(a, S, R, robust)
     with ThreadPoolExecutor(workers) as ex:
         return np.concatenate(list(ex.map(job, range(len(seeds)))), 0)

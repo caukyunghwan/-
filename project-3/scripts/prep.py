@@ -58,7 +58,29 @@ def bilinear(img, sy, sx):
     return top + (c + (d - c) * fx - top) * fy
 
 
-def moments(ink, trim=3.0):
+def _min3(a):
+    """3x3 최소값 필터 (침식). 가장자리 바깥은 0."""
+    N, H, W = a.shape
+    p = np.pad(a, ((0, 0), (1, 1), (1, 1)))
+    out = p[:, 0:H, 0:W]
+    for i in range(3):
+        for j in range(3):
+            out = np.minimum(out, p[:, i:i + H, j:j + W])
+    return out
+
+
+def _max3(a):
+    """3x3 최대값 필터 (팽창)."""
+    N, H, W = a.shape
+    p = np.pad(a, ((0, 0), (1, 1), (1, 1)))
+    out = p[:, 0:H, 0:W]
+    for i in range(3):
+        for j in range(3):
+            out = np.maximum(out, p[:, i:i + H, j:j + W])
+    return out
+
+
+def moments(ink, trim=3.0, robust=False):
     """무게중심(cy,cx)과 회전반경 rg. 먼 곳의 잔여 노이즈를 빼려고 2번 반복.
 
     - 무게중심: 잉크 양을 무게로 한 좌표 평균 → 글자의 "가운데".
@@ -67,10 +89,20 @@ def moments(ink, trim=3.0):
     - 무게 w: 잉크 값 0.2 이하는 0, 0.8 이상은 1 로 잘라 희미한 얼룩의 영향을 줄인다.
     - 2번째 반복에서는 무게중심에서 trim·rg(=3·rg) 보다 먼 점을 빼고 다시 계산한다
       (미디언 뒤에도 남은 먼 노이즈 점이 무게중심을 끌어가지 않게).
+    - robust=True (2026-12-09 추가, 새 데이터 공지 대응): 무게를 잴 때 "열림(opening)" 을 한 번 건다.
+      잉크를 0.5 기준으로 흑백으로 만든 뒤 3x3 침식 → 3x3 팽창하면, 두께 2~3픽셀 이하의 가는 선
+      (공지의 대각선·작은 획)은 사라지고 굵은 글자 획은 거의 그대로 남는다. 그 위치만 무게로 쓴다.
+      가는 폰트라서 열림 뒤 잉크가 30% 미만만 남으면 그 이미지는 원래 무게를 쓴다.
+      (CNN 에 들어가는 이미지는 바꾸지 않는다. 중심·크기 계산에만 쓴다.)
     """
     N, H, W = ink.shape
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     w = np.clip((ink - 0.2) / 0.6, 0, 1)
+    if robust:
+        opened = _max3(_min3((w > 0.5).astype(np.float32)))
+        wo = w * opened
+        keep = wo.sum((1, 2)) >= 0.3 * w.sum((1, 2))
+        w = np.where(keep[:, None, None], wo, w)
     mask = np.ones_like(w)
     for _ in range(2):
         ww = w * mask
@@ -83,7 +115,7 @@ def moments(ink, trim=3.0):
     return cy, cx, rg
 
 
-def normalize(ink, S=32, R=7.0):
+def normalize(ink, S=32, R=7.0, robust=False):
     """ink [N,64,64] (잉크=1) -> [N,S,S]. 회전반경 rg 가 출력에서 R 픽셀이 되게 맞춤.
 
     출력 S×S 격자의 각 점 (가운데 기준 좌표 g) 을 원본 좌표로 옮긴다:
@@ -91,7 +123,7 @@ def normalize(ink, S=32, R=7.0):
     → 글자 가운데가 출력 가운데에 오고, 글자 크기(rg)가 항상 R 픽셀이 된다.
     최종 모델은 S=32, R=6.5 (train 에서 글자 끝이 rg 의 2.31배 이내(99%) → 6.5×2.31 ≈ 15픽셀 < 16).
     """
-    cy, cx, rg = moments(ink)
+    cy, cx, rg = moments(ink, robust=robust)
     k = (rg / R)[:, None, None]                        # 출력 1픽셀 = 원본 몇 픽셀인지
     g = (np.arange(S, dtype=np.float32) - (S - 1) / 2)  # 출력 격자의 가운데 기준 좌표 (-15.5 ~ 15.5)
     sy = cy[:, None, None] + g[None, :, None] * k
@@ -100,14 +132,18 @@ def normalize(ink, S=32, R=7.0):
     return bilinear(ink, sy, sx)
 
 
-def preprocess(X, S=32, R=7.0, chunk=2000):
+def preprocess(X, S=32, R=7.0, chunk=2000, robust=False, med=1):
     """X [N,4096] (1=흰 배경) -> [N,S,S] float32 (잉크=1).
 
     메모리를 아끼려고 2000장씩 나눠 처리한다. 학습·예측 모두 R=6.5 를 넘겨서 쓴다 (기본값 7.0 은 안 쓰임).
+    robust: moments 설명 참고. med: 미디언 필터를 몇 번 걸지 (노이즈가 아주 강할 때 2).
+    기본값(robust=False, med=1)이면 2026-12-08 제출 모델과 똑같이 처리한다.
     """
     X = np.asarray(X, np.float32).reshape(-1, 64, 64)
     out = []
     for s in range(0, len(X), chunk):
-        ink = median3(1.0 - X[s:s + chunk])
-        out.append(normalize(ink, S, R))
+        ink = 1.0 - X[s:s + chunk]
+        for _ in range(med):
+            ink = median3(ink)
+        out.append(normalize(ink, S, R, robust))
     return np.concatenate(out, 0)

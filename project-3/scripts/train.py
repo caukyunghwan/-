@@ -24,7 +24,9 @@ from nn import init_params, forward, backward, softmax_ce, AdamW, update_bn
 # 증강 세기 (aug.py 설명 참고): 회전 ±30°, 크기·종횡비는 로그 범위, 이동 ±4px, 탄성 1.5px,
 # 굵게 25%·얇게 15% 확률, 솔트앤페퍼 밀도 0~30%
 AUG = dict(rot=30, scale=0.25, aspect=0.15, shear=0.2, shift=4, elastic=1.5,
-           p_dilate=0.25, p_erode=0.15, noise=0.30)
+           p_dilate=0.25, p_erode=0.15, noise=0.30,
+           # 2026-12-09 공지 대응 증강 (기본 0 = 끔 → 예전 실험 그대로 재현): 잘림·작은 획·대각선
+           p_crop=0.0, crop_lo=0.1, crop_hi=0.4, p_strokes=0.0, p_diag=0.0)
 # 모델 구조 목록. 최종 모델은 "c3" (32×32 입력 → 합성곱 6층 → FC 2층, 파라미터 820,094개).
 # "small" 은 만들어 두었지만 실험에 쓰지 않았다.
 ARCH = {
@@ -39,7 +41,7 @@ ARCH = {
 #   batch 128 = shards 8 × 16장, lr 은 최대 학습률, wd 는 weight decay, smooth 는 라벨 스무딩,
 #   S·R 은 전처리 출력 크기와 정규화 반경. 실험에서는 모두 epochs=20 으로 돌렸다 (기본값 40 은 안 씀).
 CFG = dict(arch="c3", epochs=40, batch=128, shards=8, lr=2e-3, wd=5e-4, smooth=0.1, S=32, R=6.5, seed=0,
-           aug=1, holdout=1, **{f"aug_{k}": v for k, v in AUG.items()})
+           aug=1, holdout=1, prep_robust=0, prep_med=1, **{f"aug_{k}": v for k, v in AUG.items()})
 
 
 def load(n):
@@ -66,16 +68,20 @@ def main():
     rng = np.random.default_rng(cfg["seed"])
     Xtr, ytr = load("train")
     S, R = cfg["S"], cfg["R"]
+    PK = dict(robust=bool(cfg["prep_robust"]), med=cfg["prep_med"])   # 전처리 옵션 (prep.preprocess 설명)
     val = {}
     if cfg["holdout"]:
         sp = np.load(os.path.join(ROOT, "tmp", "val_split.npz"))
-        val = {"vnear": (preprocess(Xtr[sp["val"]], S, R), ytr[sp["val"]]),
-               "vfar": (preprocess(sp["Xfar"], S, R), ytr[sp["val"]])}
+        val = {"vnear": (preprocess(Xtr[sp["val"]], S, R, **PK), ytr[sp["val"]]),
+               "vfar": (preprocess(sp["Xfar"], S, R, **PK), ytr[sp["val"]])}
+        hard = os.path.join(ROOT, "tmp", "val_hard.npz")   # 공지 변경점을 강하게 흉내 낸 검증셋 (있으면)
+        if os.path.exists(hard):
+            val["vhard"] = (preprocess(np.load(hard)["X"], S, R, **PK), ytr[sp["val"]])
         Xtr, ytr = Xtr[sp["tr"]], ytr[sp["tr"]]
     # 증강의 출발점: 노이즈를 지운 64×64 잉크맵 (한 번만 계산해 두고 매 에폭 다르게 변형)
     inkb = median3(1.0 - Xtr.reshape(-1, 64, 64).astype(np.float32))
     # 증강을 끈 실험(#3)에서는 전처리만 한 이미지를 매 에폭 그대로 쓴다
-    Ptr_clean = preprocess(Xtr, S, R) if not cfg["aug"] else None
+    Ptr_clean = preprocess(Xtr, S, R, **PK) if not cfg["aug"] else None
     spec = ARCH[cfg["arch"]]
     p = init_params(spec, (S, S, 1), rng)
     opt = AdamW(p, lr=cfg["lr"], wd=cfg["wd"])
@@ -83,7 +89,7 @@ def main():
     pool = ThreadPoolExecutor(cfg["shards"])
     for ep in range(cfg["epochs"]):
         t0 = time.time()
-        P = augment_and_prep(inkb, rng, aug, S, R) if cfg["aug"] else Ptr_clean
+        P = augment_and_prep(inkb, rng, aug, S, R, **PK) if cfg["aug"] else Ptr_clean
         idx = rng.permutation(N); tl = 0; tc = 0
         for s in range(0, N, cfg["batch"]):
             bi = idx[s:s + cfg["batch"]]
@@ -115,7 +121,7 @@ def main():
             msg += f" {n} {(z.argmax(1) == yv).mean():.4f} nll {nll:.3f}"
         log(msg + f" lr {lr:.2e} {time.time() - t0:.0f}s")
     # 저장 형식 = submission.py 가 읽는 형식 (spec, 전처리 크기 S·R, 가중치, 학습 설정)
-    model = dict(spec=spec, S=S, R=R, params=p, cfg=cfg)
+    model = dict(spec=spec, S=S, R=R, params=p, cfg=cfg, **PK)
     with open(os.path.join(out, "model.pkl"), "wb") as f: pickle.dump(model, f)
     log(f"saved {os.path.getsize(os.path.join(out, 'model.pkl')) / 1e6:.1f} MB")
 
