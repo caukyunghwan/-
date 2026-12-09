@@ -14,7 +14,7 @@
                    p_dilate=0.25, p_erode=0.15, noise=0.30   (scripts/train.py 의 AUG)
 """
 import numpy as np
-from prep import bilinear, median3, normalize
+from prep import bilinear, median3, normalize, prep_ink
 
 
 def _maxf(a):
@@ -94,6 +94,132 @@ def crop_shift(out, rng, p, lo, hi):
     return out
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-09 (#12) 증강 다양화: 한 가지 방식에만 맞춰지는 것(과적합, #11)을 줄이려고
+# 같은 공지 변경점을 여러 방식으로 만든다. 설정이 없으면 모두 꺼짐 → 예전 실험 그대로 재현.
+# ---------------------------------------------------------------------------
+
+def perspective_bend(out, rng, p):
+    """확률 p 로 원근 변환(작은 호모그래피) + 사인파 휘기. 아핀·격자 탄성과 다른 모양의 기하 변형."""
+    N = len(out)
+    m = rng.random(N) < p
+    if not m.any():
+        return out
+    k = int(m.sum())
+    c = 31.5
+    px = rng.uniform(-0.007, 0.007, k)[:, None, None]; py = rng.uniform(-0.007, 0.007, k)[:, None, None]
+    u = _XX[None] - c; v = _YY[None] - c
+    w = 1 + px * u + py * v
+    su = u / w; sv = v / w
+    amp = rng.uniform(0, 3, k)[:, None, None]; lam = rng.uniform(14, 40, k)[:, None, None]
+    ph = rng.uniform(0, 2 * np.pi, k)[:, None, None]
+    horiz = (rng.random(k) < 0.5)[:, None, None]
+    su2 = su + np.where(horiz, amp * np.sin(2 * np.pi * sv / lam + ph), 0)
+    sv2 = sv + np.where(~horiz, amp * np.sin(2 * np.pi * su / lam + ph), 0)
+    out = out.copy()
+    out[m] = bilinear(out[m], (sv2 + c).astype(np.float32), (su2 + c).astype(np.float32))
+    return out
+
+
+def blur_threshold(out, rng, p):
+    """확률 p 로 가우시안 흐림 뒤 다른 문턱값으로 다시 선명하게 → 획 굵기가 부드럽게 바뀜."""
+    N = len(out)
+    m = rng.random(N) < p
+    if not m.any():
+        return out
+    a = out[m]
+    k = np.exp(-np.arange(-3, 4) ** 2 / (2 * 1.2 ** 2)).astype(np.float32); k /= k.sum()
+    pa = np.pad(a, ((0, 0), (3, 3), (3, 3)), mode="edge")
+    t = sum(k[j] * pa[:, :, j:j + 64] for j in range(7))
+    b = sum(k[j] * t[:, j:j + 64, :] for j in range(7))
+    thr = rng.uniform(0.2, 0.65, len(a))[:, None, None]
+    out = out.copy(); out[m] = np.clip((b - thr) / 0.15 + 0.5, 0, 1)
+    return out
+
+
+def erase_edge(out, rng, p, lo=0.1, hi=0.4):
+    """확률 p 로 글자를 옮기지 않고, 글자 영역(잉크 0.5 이상)의 한쪽 끝 띠(폭의 lo~hi)를 지운다."""
+    N = len(out)
+    m = rng.random(N) < p
+    if not m.any():
+        return out
+    a = out[m].copy()
+    k = len(a)
+    ink = a > 0.5
+    rows = ink.any(2); cols = ink.any(1)
+    has = rows.any(1)
+    y0 = rows.argmax(1); y1 = 63 - rows[:, ::-1].argmax(1)
+    x0 = cols.argmax(1); x1 = 63 - cols[:, ::-1].argmax(1)
+    f = rng.uniform(lo, hi, k); side = rng.integers(0, 4, k)
+    hy = (f * (y1 - y0 + 1)).astype(int); hx = (f * (x1 - x0 + 1)).astype(int)
+    g = np.arange(64)
+    Y = g[None, :, None]; X = g[None, None, :]
+    s = side[:, None, None]
+    mask = (((s == 0) & (Y < (y0 + hy)[:, None, None])) | ((s == 1) & (Y > (y1 - hy)[:, None, None]))
+            | ((s == 2) & (X < (x0 + hx)[:, None, None])) | ((s == 3) & (X > (x1 - hx)[:, None, None])))
+    mask &= has[:, None, None]
+    a[mask] = 0
+    out = out.copy(); out[m] = a
+    return out
+
+
+def add_long_lines(out, rng, p):
+    """확률 p 로 모든 방향(가로·세로 포함)의 긴 직선 1개, 그 이미지 중 40% 는 1개 더. 두께 1~4px."""
+    N = len(out)
+    for prob in (p, 0.4 * p):
+        m = rng.random(N) < prob
+        ang = rng.uniform(0, np.pi, N); off = rng.uniform(-22, 22, N)
+        nx, ny = np.cos(ang)[:, None, None], np.sin(ang)[:, None, None]
+        dist = np.abs((_XX[None] - 31.5) * nx + (_YY[None] - 31.5) * ny - off[:, None, None])
+        stroke = np.clip(rng.uniform(1, 4, N)[:, None, None] / 2 + 0.5 - dist, 0, 1)
+        out = np.where(m[:, None, None], np.maximum(out, stroke), out)
+    return out
+
+
+def add_curves_dots(out, rng, p):
+    """확률 p 로 짧은 2차 베지어 곡선 1~2개와 점(원) 0~3개."""
+    N = len(out)
+    t = np.linspace(0, 1, 30, dtype=np.float32)[None, :, None]
+    sel = rng.random(N) < p
+    for j in range(2):
+        m = sel & (rng.random(N) < (1.0 if j == 0 else 0.5))
+        if not m.any():
+            continue
+        k = int(m.sum())
+        p0 = rng.uniform(4, 60, (k, 1, 2)); p2 = p0 + rng.normal(0, 8, (k, 1, 2))
+        p1 = (p0 + p2) / 2 + rng.normal(0, 5, (k, 1, 2))
+        pts = (1 - t) ** 2 * p0 + 2 * (1 - t) * t * p1 + t ** 2 * p2
+        d = np.sqrt(((_YY[None, None] - pts[:, :, 0, None, None]) ** 2 + (_XX[None, None] - pts[:, :, 1, None, None]) ** 2).min(1))
+        o = out[m]; out = out.copy()
+        out[m] = np.maximum(o, np.clip(rng.uniform(1.5, 3.5, k)[:, None, None] / 2 + 0.5 - d, 0, 1))
+    for _ in range(3):
+        m = sel & (rng.random(N) < 0.4)
+        if not m.any():
+            continue
+        k = int(m.sum())
+        cy = rng.uniform(3, 61, k)[:, None, None]; cx = rng.uniform(3, 61, k)[:, None, None]
+        r = rng.uniform(1, 2.5, k)[:, None, None]
+        dot = np.clip(r + 0.5 - np.sqrt((_YY[None] - cy) ** 2 + (_XX[None] - cx) ** 2), 0, 1)
+        out = out.copy(); out[m] = np.maximum(out[m], dot)
+    return out
+
+
+def other_noise(out, rng, p_clump, p_gauss):
+    """덩어리(2x2) 솔트앤페퍼 (확률 p_clump, 밀도 3~12%) 와 가우시안 노이즈 (확률 p_gauss, 표준편차 0.05~0.25)."""
+    N = len(out)
+    m = rng.random(N) < p_clump
+    if m.any():
+        dens = rng.uniform(0.03, 0.12, N)[:, None, None]
+        r = np.repeat(np.repeat(rng.random((N, 32, 32)), 2, 1), 2, 2)
+        cl = np.where(r < dens / 2, 1.0, np.where(r < dens, 0.0, out))
+        out = np.where(m[:, None, None], cl, out)
+    m = rng.random(N) < p_gauss
+    if m.any():
+        g = out + rng.normal(0, 1, out.shape) * rng.uniform(0.05, 0.25, N)[:, None, None]
+        out = np.where(m[:, None, None], np.clip(g, 0, 1), out)
+    return out.astype(np.float32)
+
+
 def augment(ink, rng, cfg):
     """ink [N,64,64] -> 무작위 변형한 [N,64,64]. 이미지마다 변형 값이 다르다."""
     N = len(ink)
@@ -124,6 +250,10 @@ def augment(ink, rng, cfg):
             coarse = rng.normal(0, cfg["elastic"], (N, 5, 5)).astype(np.float32)  # 격자점마다 무작위 밀림
             s += M @ coarse @ M.T                                                  # 64×64 의 부드러운 변위장
     out = bilinear(ink, sy.astype(np.float32), sx.astype(np.float32))
+    if cfg.get("p_persp", 0) > 0:                       # (#12) 원근 + 사인파 휘기
+        out = perspective_bend(out, rng, cfg["p_persp"])
+    if cfg.get("p_blurthr", 0) > 0:                     # (#12) 흐림 + 문턱 굵기 변화
+        out = blur_threshold(out, rng, cfg["p_blurthr"])
     # 4) 획 두께: 일부는 두껍게, 일부는 얇게 (폰트마다 획 굵기가 다르므로)
     r = rng.random(N)
     d = r < cfg["p_dilate"]; e = (r >= cfg["p_dilate"]) & (r < cfg["p_dilate"] + cfg["p_erode"])
@@ -136,6 +266,14 @@ def augment(ink, rng, cfg):
         out = add_strokes(out, rng, cfg["p_strokes"])
     if cfg.get("p_diag", 0) > 0:
         out = add_diagonal(out, rng, cfg["p_diag"])
+    if cfg.get("p_erase", 0) > 0:                       # (#12) 지우는 방식의 잘림
+        out = erase_edge(out, rng, cfg["p_erase"], cfg.get("crop_lo", 0.1), cfg.get("crop_hi", 0.4))
+    if cfg.get("p_lines", 0) > 0:                       # (#12) 모든 방향의 긴 직선
+        out = add_long_lines(out, rng, cfg["p_lines"])
+    if cfg.get("p_curves", 0) > 0:                      # (#12) 곡선·점
+        out = add_curves_dots(out, rng, cfg["p_curves"])
+    if cfg.get("p_clump", 0) > 0 or cfg.get("p_gauss", 0) > 0:   # (#12) 다른 모양의 노이즈
+        out = other_noise(out, rng, cfg.get("p_clump", 0), cfg.get("p_gauss", 0))
     # 5) 솔트앤페퍼 노이즈 다시 뿌리기: 이미지마다 밀도 0~noise, 절반은 검은 점(잉크), 절반은 흰 점(구멍)
     dens = rng.uniform(0, cfg["noise"], N)[:, None, None]
     u = rng.random(out.shape)
@@ -144,7 +282,7 @@ def augment(ink, rng, cfg):
     return out
 
 
-def augment_and_prep(ink, rng, cfg, S, R, workers=12, chunk=500, robust=False, med=1):
+def augment_and_prep(ink, rng, cfg, S, R, workers=12, chunk=500, **pk):
     """청크로 나눠 스레드 병렬 처리 (free-threaded 파이썬에서 실제 병렬).
 
     증강 → 미디언 → 정규화 를 500장씩 12개 스레드로 동시에 처리 (1에폭 9,900장에 약 9초).
@@ -155,9 +293,6 @@ def augment_and_prep(ink, rng, cfg, S, R, workers=12, chunk=500, robust=False, m
 
     def job(k):
         r = np.random.default_rng(seeds[k]); part = ink[k * chunk:(k + 1) * chunk]
-        a = augment(part, r, cfg)
-        for _ in range(med):
-            a = median3(a)
-        return normalize(a, S, R, robust)
+        return prep_ink(augment(part, r, cfg), S, R, **pk)   # 예측 때와 같은 전처리 (prep.prep_ink)
     with ThreadPoolExecutor(workers) as ex:
         return np.concatenate(list(ex.map(job, range(len(seeds)))), 0)

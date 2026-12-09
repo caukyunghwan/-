@@ -26,7 +26,9 @@ from nn import init_params, forward, backward, softmax_ce, AdamW, update_bn
 AUG = dict(rot=30, scale=0.25, aspect=0.15, shear=0.2, shift=4, elastic=1.5,
            p_dilate=0.25, p_erode=0.15, noise=0.30,
            # 2026-12-09 공지 대응 증강 (기본 0 = 끔 → 예전 실험 그대로 재현): 잘림·작은 획·대각선
-           p_crop=0.0, crop_lo=0.1, crop_hi=0.4, p_strokes=0.0, p_diag=0.0)
+           p_crop=0.0, crop_lo=0.1, crop_hi=0.4, p_strokes=0.0, p_diag=0.0,
+           # 2026-12-09 (#12) 증강 다양화 (기본 0 = 끔): 원근·휘기, 흐림 굵기, 지우는 잘림, 모든 방향 직선, 곡선·점, 덩어리·가우시안 노이즈
+           p_persp=0.0, p_blurthr=0.0, p_erase=0.0, p_lines=0.0, p_curves=0.0, p_clump=0.0, p_gauss=0.0)
 # 모델 구조 목록. 최종 모델은 "c3" (32×32 입력 → 합성곱 6층 → FC 2층, 파라미터 820,094개).
 # "small" 은 만들어 두었지만 실험에 쓰지 않았다.
 ARCH = {
@@ -41,7 +43,10 @@ ARCH = {
 #   batch 128 = shards 8 × 16장, lr 은 최대 학습률, wd 는 weight decay, smooth 는 라벨 스무딩,
 #   S·R 은 전처리 출력 크기와 정규화 반경. 실험에서는 모두 epochs=20 으로 돌렸다 (기본값 40 은 안 씀).
 CFG = dict(arch="c3", epochs=40, batch=128, shards=8, lr=2e-3, wd=5e-4, smooth=0.1, S=32, R=6.5, seed=0,
-           aug=1, holdout=1, prep_robust=0, prep_med=1, **{f"aug_{k}": v for k, v in AUG.items()})
+           aug=1, holdout=1, prep_robust=0, prep_med=1, prep_deskew=0,
+           prep_slant=0, prep_aspect=0.0, prep_dethin=0, prep_stroke=0,
+           # split: holdout=1 일 때 쓸 분할 파일 tmp/{split}.npz. "style_split" = 필체 묶음 떼어 내기 (near 대응)
+           split="val_split", **{f"aug_{k}": v for k, v in AUG.items()})
 
 
 def load(n):
@@ -68,14 +73,17 @@ def main():
     rng = np.random.default_rng(cfg["seed"])
     Xtr, ytr = load("train")
     S, R = cfg["S"], cfg["R"]
-    PK = dict(robust=bool(cfg["prep_robust"]), med=cfg["prep_med"])   # 전처리 옵션 (prep.preprocess 설명)
+    PK = dict(robust=bool(cfg["prep_robust"]), med=cfg["prep_med"], deskew=bool(cfg["prep_deskew"]),
+              slant=bool(cfg["prep_slant"]), aspect=cfg["prep_aspect"], dethin=bool(cfg["prep_dethin"]), stroke=cfg["prep_stroke"])   # 전처리 옵션 (prep.preprocess 설명)
     val = {}
     if cfg["holdout"]:
-        sp = np.load(os.path.join(ROOT, "tmp", "val_split.npz"))
+        sp = np.load(os.path.join(ROOT, "tmp", f"{cfg['split']}.npz"))
         val = {"vnear": (preprocess(Xtr[sp["val"]], S, R, **PK), ytr[sp["val"]]),
                "vfar": (preprocess(sp["Xfar"], S, R, **PK), ytr[sp["val"]])}
-        hard = os.path.join(ROOT, "tmp", "val_hard.npz")   # 공지 변경점을 강하게 흉내 낸 검증셋 (있으면)
-        if os.path.exists(hard):
+        if "Xmild" in sp.files:                            # style_split: 못 본 필체 + 공지 변경점 약하게
+            val["vmild"] = (preprocess(sp["Xmild"], S, R, **PK), ytr[sp["val"]])
+        hard = os.path.join(ROOT, "tmp", "val_hard.npz")   # 공지 변경점을 강하게 흉내 낸 검증셋 (val_split 의 990장 기준)
+        if os.path.exists(hard) and cfg["split"] == "val_split":
             val["vhard"] = (preprocess(np.load(hard)["X"], S, R, **PK), ytr[sp["val"]])
         Xtr, ytr = Xtr[sp["tr"]], ytr[sp["tr"]]
     # 증강의 출발점: 노이즈를 지운 64×64 잉크맵 (한 번만 계산해 두고 매 에폭 다르게 변형)

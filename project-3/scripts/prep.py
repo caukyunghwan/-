@@ -80,7 +80,7 @@ def _max3(a):
     return out
 
 
-def moments(ink, trim=3.0, robust=False):
+def moments(ink, trim=3.0, robust=False, return_cov=False):
     """무게중심(cy,cx)과 회전반경 rg. 먼 곳의 잔여 노이즈를 빼려고 2번 반복.
 
     - 무게중심: 잉크 양을 무게로 한 좌표 평균 → 글자의 "가운데".
@@ -94,6 +94,7 @@ def moments(ink, trim=3.0, robust=False):
       (공지의 대각선·작은 획)은 사라지고 굵은 글자 획은 거의 그대로 남는다. 그 위치만 무게로 쓴다.
       가는 폰트라서 열림 뒤 잉크가 30% 미만만 남으면 그 이미지는 원래 무게를 쓴다.
       (CNN 에 들어가는 이미지는 바꾸지 않는다. 중심·크기 계산에만 쓴다.)
+    - return_cov=True (2026-12-09 추가, 회전 정규화용): 잉크 좌표의 공분산 (세로 분산, 가로 분산, 공분산) 도 돌려준다.
     """
     N, H, W = ink.shape
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
@@ -112,10 +113,14 @@ def moments(ink, trim=3.0, robust=False):
         d2 = (yy - cy[:, None, None]) ** 2 + (xx - cx[:, None, None]) ** 2
         rg = np.sqrt((ww * d2).sum((1, 2)) / m) + 1e-3
         mask = (d2 <= (trim * rg[:, None, None]) ** 2).astype(np.float32)
+    if return_cov:
+        dy = yy - cy[:, None, None]; dx = xx - cx[:, None, None]
+        vyy = (ww * dy * dy).sum((1, 2)) / m; vxx = (ww * dx * dx).sum((1, 2)) / m; vxy = (ww * dy * dx).sum((1, 2)) / m
+        return cy, cx, rg, vyy, vxx, vxy
     return cy, cx, rg
 
 
-def normalize(ink, S=32, R=7.0, robust=False):
+def normalize(ink, S=32, R=7.0, robust=False, deskew=False, slant=False, aspect=0.0):
     """ink [N,64,64] (잉크=1) -> [N,S,S]. 회전반경 rg 가 출력에서 R 픽셀이 되게 맞춤.
 
     출력 S×S 격자의 각 점 (가운데 기준 좌표 g) 을 원본 좌표로 옮긴다:
@@ -123,27 +128,125 @@ def normalize(ink, S=32, R=7.0, robust=False):
     → 글자 가운데가 출력 가운데에 오고, 글자 크기(rg)가 항상 R 픽셀이 된다.
     최종 모델은 S=32, R=6.5 (train 에서 글자 끝이 rg 의 2.31배 이내(99%) → 6.5×2.31 ≈ 15픽셀 < 16).
     """
+    k = None
+    g = (np.arange(S, dtype=np.float32) - (S - 1) / 2)  # 출력 격자의 가운데 기준 좌표 (-15.5 ~ 15.5)
+    if deskew:
+        # 회전 정규화 (2026-12-09, 실험 #13): 잉크 좌표의 공분산에서 가장 길게 퍼진 방향(주축)의 각도 ψ 를 구해
+        # 그 방향이 출력의 세로축이 되도록 격자를 돌린다. ψ = ½·atan2(2·공분산, 세로분산 − 가로분산), 세로축 기준.
+        # 주축은 180° 를 구별하지 못하고, 둥근 글자는 주축이 불안정하다 → 이런 경우는 증강으로 함께 배운다.
+        cy, cx, rg, vyy, vxx, vxy = moments(ink, robust=robust, return_cov=True)
+        psi = 0.5 * np.arctan2(2 * vxy, vyy - vxx)
+        c_, s_ = np.cos(psi)[:, None, None], np.sin(psi)[:, None, None]
+        k = (rg / R)[:, None, None]
+        gy = g[None, :, None]; gx = g[None, None, :]
+        sy = cy[:, None, None] + k * (c_ * gy - s_ * gx)
+        sx = cx[:, None, None] + k * (s_ * gy + c_ * gx)
+        return bilinear(ink, sy.astype(np.float32), sx.astype(np.float32))
+    if slant or aspect > 0:
+        # 기울임·종횡비 정규화 (2026-12-09, 공지의 "기울기·종횡비 변화폭 증가" 대응)
+        # - slant: 이탤릭처럼 기운 정도 s = 공분산 / 세로분산 (세로로 1 내려갈 때 가로로 s 만큼 밀림) 을 되돌림.
+        #   MNIST 에서 쓰는 deslant 와 같은 방식. 회전과 달리 세로 획은 세로로 남는다.
+        # - aspect = α (0~1): 기울임을 편 뒤의 가로/세로 퍼짐 비율 ρ = √(가로분산'/세로분산) 을 ρ^α 만큼 되돌림.
+        #   α=1 이면 가로·세로 퍼짐을 똑같이, α=0.5 면 절반만 (원래 넓적·길쭉한 글자 모양 정보를 일부 남김).
+        cy, cx, rg, vyy, vxx, vxy = moments(ink, robust=robust, return_cov=True)
+        sh = (vxy / (vyy + 1e-6)) if slant else np.zeros_like(vyy)
+        vxx2 = np.maximum(vxx - sh * sh * vyy, 1e-6) if slant else vxx       # 기울임을 편 뒤 가로 분산
+        rho = np.sqrt(vxx2 / (vyy + 1e-6))
+        ay = rho ** (aspect / 2); ax = rho ** (-aspect / 2)                    # 세로·가로 배율 (넓이는 유지)
+        k = (rg / R)[:, None, None]
+        gy = g[None, :, None]; gx = g[None, None, :]
+        sy = cy[:, None, None] + k * gy / ay[:, None, None]
+        sx = cx[:, None, None] + k * (gx / ax[:, None, None] + sh[:, None, None] * gy / ay[:, None, None])
+        return bilinear(ink, sy.astype(np.float32), sx.astype(np.float32))
     cy, cx, rg = moments(ink, robust=robust)
     k = (rg / R)[:, None, None]                        # 출력 1픽셀 = 원본 몇 픽셀인지
-    g = (np.arange(S, dtype=np.float32) - (S - 1) / 2)  # 출력 격자의 가운데 기준 좌표 (-15.5 ~ 15.5)
     sy = cy[:, None, None] + g[None, :, None] * k
     sx = cx[:, None, None] + g[None, None, :] * k
     sy = np.broadcast_to(sy, (len(ink), S, S)); sx = np.broadcast_to(sx, (len(ink), S, S))
     return bilinear(ink, sy, sx)
 
 
-def preprocess(X, S=32, R=7.0, chunk=2000, robust=False, med=1):
+def remove_thin(ink, keep_ratio=0.3):
+    """가는 선 지우기 (2026-12-09): 이미지에서 두께 2~3픽셀 이하의 구조(대각선·작은 획·긁힘)를 지운다.
+    잉크를 0.5 기준 흑백으로 만들고 열림(3x3 침식→팽창)을 건 뒤, 그 결과를 한 번 더 팽창한 영역 안의 잉크만 남긴다
+    (굵은 글자 획의 가장자리는 살림). 가는 폰트라서 잉크가 keep_ratio 미만만 남으면 그 이미지는 그대로 둔다.
+    moments(robust=True) 는 '중심·크기를 잴 때만' 무시했고, 이 함수는 CNN 에 들어가는 이미지에서도 지운다.
+    """
+    b = (ink > 0.5).astype(np.float32)
+    keep = _max3(_max3(_min3(b)))
+    out = ink * keep
+    ok = out.sum((1, 2)) >= keep_ratio * ink.sum((1, 2))
+    return np.where(ok[:, None, None], out, ink).astype(np.float32)
+
+
+def _neighbors(b):
+    """b [N,H,W] (0/1) → Zhang-Suen 순서의 8이웃 P2..P9 (위부터 시계 방향)."""
+    p = np.pad(b, ((0, 0), (1, 1), (1, 1)))
+    H, W = b.shape[1:]
+    sl = lambda dy, dx: p[:, 1 + dy:1 + dy + H, 1 + dx:1 + dx + W]
+    return [sl(-1, 0), sl(-1, 1), sl(0, 1), sl(1, 1), sl(1, 0), sl(1, -1), sl(0, -1), sl(-1, -1)]
+
+
+def thin(b, max_iter=30):
+    """Zhang-Suen 세선화: 흑백 이미지의 획을 1픽셀 두께 뼈대로 깎는다 (모든 이미지를 한꺼번에)."""
+    b = b.astype(np.uint8).copy()
+    for _ in range(max_iter):
+        changed = False
+        for step in (0, 1):
+            P = _neighbors(b)
+            Bn = sum(P)                                               # 잉크 이웃 수
+            seq = P + [P[0]]
+            A = sum(((seq[i] == 0) & (seq[i + 1] == 1)).astype(np.uint8) for i in range(8))  # 0→1 바뀌는 횟수
+            p2, p4, p6, p8 = P[0], P[2], P[4], P[6]
+            if step == 0:
+                c1 = p2 * p4 * p6 == 0; c2 = p4 * p6 * p8 == 0
+            else:
+                c1 = p2 * p4 * p8 == 0; c2 = p2 * p6 * p8 == 0
+            rm = (b == 1) & (Bn >= 2) & (Bn <= 6) & (A == 1) & c1 & c2
+            if rm.any():
+                b[rm] = 0; changed = True
+        if not changed:
+            break
+    return b
+
+
+def stroke_norm(P, width=1):
+    """획 굵기 통일 (2026-12-09): 정규화된 S x S 이미지를 흑백 → 1픽셀 뼈대 → + 모양 팽창 width 번 → 일정한 굵기 (width 1 이면 약 3픽셀).
+    폰트마다 다른 획 굵기를 없애 처음 보는 필체에 덜 흔들리게 하려는 것. 뼈대가 거의 없으면 원래 이미지를 쓴다."""
+    sk = thin(P > 0.5).astype(np.float32)
+    out = sk
+    for _ in range(width):                                            # + 모양 팽창 (3x3 보다 덜 뭉개짐, 고리가 덜 막힘)
+        p = np.pad(out, ((0, 0), (1, 1), (1, 1)))
+        out = np.maximum.reduce([out, p[:, :-2, 1:-1], p[:, 2:, 1:-1], p[:, 1:-1, :-2], p[:, 1:-1, 2:]])
+    ok = sk.sum((1, 2)) >= 5
+    return np.where(ok[:, None, None], out, P).astype(np.float32)
+
+
+def preprocess(X, S=32, R=7.0, chunk=2000, robust=False, med=1, deskew=False, slant=False, aspect=0.0,
+               dethin=False, stroke=0):
     """X [N,4096] (1=흰 배경) -> [N,S,S] float32 (잉크=1).
 
     메모리를 아끼려고 2000장씩 나눠 처리한다. 학습·예측 모두 R=6.5 를 넘겨서 쓴다 (기본값 7.0 은 안 쓰임).
     robust: moments 설명 참고. med: 미디언 필터를 몇 번 걸지 (노이즈가 아주 강할 때 2).
+    deskew: 회전 정규화, slant·aspect: 기울임·종횡비 정규화 (normalize 설명),
+    dethin: 가는 선 지우기 (remove_thin), stroke: 0 이면 끔, 1 이상이면 획 굵기 통일 (stroke_norm 의 width).
     기본값(robust=False, med=1)이면 2026-12-08 제출 모델과 똑같이 처리한다.
     """
     X = np.asarray(X, np.float32).reshape(-1, 64, 64)
     out = []
     for s in range(0, len(X), chunk):
-        ink = 1.0 - X[s:s + chunk]
-        for _ in range(med):
-            ink = median3(ink)
-        out.append(normalize(ink, S, R, robust))
+        out.append(prep_ink(1.0 - X[s:s + chunk], S, R, robust, med, deskew, slant, aspect, dethin, stroke))
     return np.concatenate(out, 0)
+
+
+def prep_ink(ink, S=32, R=7.0, robust=False, med=1, deskew=False, slant=False, aspect=0.0, dethin=False, stroke=0):
+    """잉크맵 [N,64,64] (잉크=1) → [N,S,S]. preprocess 와 학습 증강(aug.augment_and_prep)이 같이 쓰는 처리 순서:
+    미디언 med 번 → (가는 선 지우기) → 위치·크기(·회전·기울임·종횡비) 정규화 → (획 굵기 통일)."""
+    for _ in range(med):
+        ink = median3(ink)
+    if dethin:
+        ink = remove_thin(ink)
+    P = normalize(ink, S, R, robust, deskew, slant, aspect)
+    if stroke:
+        P = stroke_norm(P, stroke)
+    return P
