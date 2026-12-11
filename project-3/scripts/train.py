@@ -11,6 +11,11 @@ dev 데이터는 학습에도 설계 판단에도 쓰지 않는다.
   3) 배치마다: 128장을 16장씩 8개로 나눠 스레드 8개가 동시에 순전파·역전파
               → 기울기 합치기 → AdamW 로 가중치 갱신 → BN 이동평균 갱신
   4) 에폭이 끝나면 검증셋 정확도·NLL 을 로그에 남김 (holdout=1 일 때)
+  (ema>0 이면 3) 뒤에 가중치 이동평균도 갱신하고, 검증·저장은 평균 가중치로 한다)
+
+v5 제출 모델 (e34, 2026-12-11) 재현 명령 — 4배 모델 + 굵은 선·덩어리·두 번 굵게 증강 + EMA, 100에폭:
+  python3.14t scripts/train.py e34_c3x4_blocks_thick_ema_full_ep100 arch=c3x4 epochs=100 holdout=0 ema=0.999     aug_rot=50 aug_shear=0.6 aug_aspect=0.6 aug_noise=0.45 aug_p_crop=0.15 aug_p_erase=0.15 aug_p_diag=0.15     aug_p_strokes=0.2 aug_p_curves=0.2 aug_p_persp=0.3 aug_p_blurthr=0.25 aug_p_gauss=0.15 prep_robust=1 prep_med=2     aug_p_lines=0.4 aug_lines_k=4 aug_lines_wlo=2 aug_lines_whi=7 aug_p_clump=0.3 aug_clump_smax=5     aug_p_dilate=0.35 aug_p_dilate2=0.4
+  (Intel i5-1340P CPU, free-threaded Python 3.14, 에폭당 약 5~7분, 100에폭 약 11.5시간)
 """
 import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # 스레드 데이터 병렬을 쓰므로 BLAS 는 1개
@@ -28,7 +33,11 @@ AUG = dict(rot=30, scale=0.25, aspect=0.15, shear=0.2, shift=4, elastic=1.5,
            # 2026-12-09 공지 대응 증강 (기본 0 = 끔 → 예전 실험 그대로 재현): 잘림·작은 획·대각선
            p_crop=0.0, crop_lo=0.1, crop_hi=0.4, p_strokes=0.0, p_diag=0.0,
            # 2026-12-09 (#12) 증강 다양화 (기본 0 = 끔): 원근·휘기, 흐림 굵기, 지우는 잘림, 모든 방향 직선, 곡선·점, 덩어리·가우시안 노이즈
-           p_persp=0.0, p_blurthr=0.0, p_erase=0.0, p_lines=0.0, p_curves=0.0, p_clump=0.0, p_gauss=0.0)
+           p_persp=0.0, p_blurthr=0.0, p_erase=0.0, p_lines=0.0, p_curves=0.0, p_clump=0.0, p_gauss=0.0,
+           # 2026-12-10 (#20) 굵은 직선 여러 개 (lines_k=0 이면 예전 방식 그대로)
+           lines_k=0, lines_wlo=1.0, lines_whi=4.0,
+           # 2026-12-10 (#23) 덩어리 노이즈 크기 2~clump_smax px, 굵게 한 것 중 일부 한 번 더 (0 이면 예전 그대로)
+           clump_smax=2, p_dilate2=0.0)
 # 모델 구조 목록. 최종 모델은 "c3" (32×32 입력 → 합성곱 6층 → FC 2층, 파라미터 820,094개).
 # "small" 은 만들어 두었지만 실험에 쓰지 않았다.
 ARCH = {
@@ -36,13 +45,35 @@ ARCH = {
            ("conv", 64), ("bn",), ("relu",), ("conv", 64), ("bn",), ("relu",), ("pool",),
            ("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",),
            ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # 2026-12-10 (#22) c3 의 채널을 1.5배 (48/96/192). 층 종류는 같고 폭만 넓힘 → 계산량 약 2.25배, 파라미터 약 143만.
+    "c3w": [("conv", 48), ("bn",), ("relu",), ("conv", 48), ("bn",), ("relu",), ("pool",),
+            ("conv", 96), ("bn",), ("relu",), ("conv", 96), ("bn",), ("relu",), ("pool",),
+            ("conv", 192), ("bn",), ("relu",), ("conv", 192), ("bn",), ("relu",), ("pool",),
+            ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # 2026-12-10 (#22) 사용자 요청으로 2배 (64/128/256). 계산량 약 4배.
+    "c3x2": [("conv", 64), ("bn",), ("relu",), ("conv", 64), ("bn",), ("relu",), ("pool",),
+             ("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",),
+             ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",),
+             ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # 2026-12-10 (#24) 3배 (96/192/384). 계산량 약 9배, 파라미터 약 420만 (model.pkl 약 17MB).
+    "c3x3": [("conv", 96), ("bn",), ("relu",), ("conv", 96), ("bn",), ("relu",), ("pool",),
+             ("conv", 192), ("bn",), ("relu",), ("conv", 192), ("bn",), ("relu",), ("pool",),
+             ("conv", 384), ("bn",), ("relu",), ("conv", 384), ("bn",), ("relu",), ("pool",),
+             ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # 2026-12-10 (#25) 4배 (128/256/512). 계산량 약 16배, 파라미터 6,683,294개 (model.pkl 약 26.8MB, 한도 30MB).
+    # v5 제출 모델이 이 구조. 1배→2배→3배→4배로 키울수록 dev A 오답이 20→12→9→8장으로 줄었고,
+    # 학습 정확도가 증강 데이터에서 80% 정도라 크기를 키워도 외우기(과적합) 신호는 없었다 (#22·#24·#25).
+    "c3x4": [("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",),
+             ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",),
+             ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("pool",),
+             ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
     "small": [("conv", 16), ("bn",), ("relu",), ("pool",), ("conv", 32), ("bn",), ("relu",), ("pool",),
               ("conv", 64), ("bn",), ("relu",), ("pool",), ("flat",), ("drop", 0.3), ("fc", 128), ("relu",), ("fc", 30)],
 }
 # 기본 설정. 명령줄에서 key=value 로 바꾼다 (예: epochs=20 holdout=0 seed=1 aug=0).
 #   batch 128 = shards 8 × 16장, lr 은 최대 학습률, wd 는 weight decay, smooth 는 라벨 스무딩,
 #   S·R 은 전처리 출력 크기와 정규화 반경. 실험에서는 모두 epochs=20 으로 돌렸다 (기본값 40 은 안 씀).
-CFG = dict(arch="c3", epochs=40, batch=128, shards=8, lr=2e-3, wd=5e-4, smooth=0.1, S=32, R=6.5, seed=0,
+CFG = dict(arch="c3", epochs=40, batch=128, shards=8, lr=2e-3, wd=5e-4, smooth=0.1, S=32, R=6.5, seed=0, ema=0.0,
            aug=1, holdout=1, prep_robust=0, prep_med=1, prep_deskew=0,
            prep_slant=0, prep_aspect=0.0, prep_dethin=0, prep_stroke=0,
            # split: holdout=1 일 때 쓸 분할 파일 tmp/{split}.npz. "style_split" = 필체 묶음 떼어 내기 (near 대응)
@@ -95,6 +126,7 @@ def main():
     opt = AdamW(p, lr=cfg["lr"], wd=cfg["wd"])
     N = len(ytr); steps = cfg["epochs"] * ((N + cfg["batch"] - 1) // cfg["batch"]); step = 0
     pool = ThreadPoolExecutor(cfg["shards"])
+    E = None   # (#32) EMA 가중치 (cfg ema>0 일 때만)
     for ep in range(cfg["epochs"]):
         t0 = time.time()
         P = augment_and_prep(inkb, rng, aug, S, R, **PK) if cfg["aug"] else Ptr_clean
@@ -119,17 +151,24 @@ def main():
             res = list(pool.map(job, range(len(parts))))     # 8개 스레드 동시 실행, 결과는 조각 순서대로
             g = {k: sum(r[1][k] for r in res) for k in res[0][1]}
             opt.step(p, g); update_bn(spec, p, [r[0] for r in res])
+            # (#32) 가중치 이동평균(EMA): E ← d·E + (1−d)·p. 마지막 몇천 스텝 가중치의 평균이라
+            #   학습률·미니배치 때문에 생기는 흔들림이 줄어든다. 모델은 여전히 하나 (앙상블 아님).
+            #   d = min(ema, (1+t)/(10+t)) → 처음엔 d 가 작아 현재 가중치를 빨리 따라가고, 점점 ema(0.999)로.
+            #   BN 이동평균(rm·rv)은 update_bn 이 p 안에서 갱신하므로 E 에도 같이 평균된다.
+            if cfg["ema"] > 0:
+                d = min(cfg["ema"], (1 + step) / (10 + step))
+                E = {k: v.copy() for k, v in p.items()} if E is None else {k: (d * E[k] + (1 - d) * p[k]).astype(p[k].dtype) for k in p}
             loss = sum(r[2] for r in res) / len(bi); correct = sum(r[3] for r in res)
             tl += loss * len(bi); tc += correct
         msg = f"ep {ep + 1:3d} loss {tl / N:.4f} trainacc {tc / N:.4f}"
         # 검증: 정확도와 NLL(= -log 정답 확률의 평균, log-softmax 로 계산)
         for n, (Pv, yv) in val.items():
-            z = logits(spec, p, Pv); z = z - z.max(1, keepdims=True)
+            z = logits(spec, E if E is not None else p, Pv); z = z - z.max(1, keepdims=True)
             nll = -(z[np.arange(len(yv)), yv] - np.log(np.exp(z).sum(1))).mean()
             msg += f" {n} {(z.argmax(1) == yv).mean():.4f} nll {nll:.3f}"
         log(msg + f" lr {lr:.2e} {time.time() - t0:.0f}s")
     # 저장 형식 = submission.py 가 읽는 형식 (spec, 전처리 크기 S·R, 가중치, 학습 설정)
-    model = dict(spec=spec, S=S, R=R, params=p, cfg=cfg, **PK)
+    model = dict(spec=spec, S=S, R=R, params=E if E is not None else p, cfg=cfg, **PK)   # EMA 를 켰으면 평균 가중치를 저장
     with open(os.path.join(out, "model.pkl"), "wb") as f: pickle.dump(model, f)
     log(f"saved {os.path.getsize(os.path.join(out, 'model.pkl')) / 1e6:.1f} MB")
 

@@ -10,8 +10,15 @@
     다시 거친다. 그래야 "예측 때 실제로 들어오는 입력" 과 같은 과정을 거친 이미지로 학습한다.
   - 매 에폭 새로 만들므로 모델은 같은 이미지를 두 번 보지 않는다 → 외우기(과적합)가 어렵다.
 
-설정값(최종 모델): rot=30, scale=0.25, aspect=0.15, shear=0.2, shift=4, elastic=1.5,
-                   p_dilate=0.25, p_erode=0.15, noise=0.30   (scripts/train.py 의 AUG)
+설정값(12/08 모델): rot=30, scale=0.25, aspect=0.15, shear=0.2, shift=4, elastic=1.5,
+                   p_dilate=0.25, p_erode=0.15, noise=0.30   (scripts/train.py 의 AUG 기본값)
+설정값(v5 = #30-full + EMA, 2026-12-11 제출본): 기본값 위에 train.py 실행 인자로 덮어씀
+  - 기하: rot=50, shear=0.6, aspect=0.6 (scale·shift·elastic 은 기본값)
+  - 굵기: p_dilate=0.35 + 그중 p_dilate2=0.4 는 한 번 더 굵게, p_erode=0.15, p_blurthr=0.25
+  - 노이즈: noise=0.45, 덩어리 p_clump=0.3 (2~clump_smax=5 px 네모), 가우시안 p_gauss=0.15
+  - 공지 변경점: 잘림 p_crop=0.15·p_erase=0.15, 작은 획 p_strokes=0.2·p_curves=0.2, 대각선 p_diag=0.15, 원근 p_persp=0.3
+  - 긴 직선: p_lines=0.4, 이미지마다 1~lines_k=4 개, 두께 lines_wlo=2~lines_whi=7 px
+    (dev A 오답 대부분에 글자 획만큼 굵은 긴 선이 지나가서 넣음, 실험 #20·#21)
 """
 import numpy as np
 from prep import bilinear, median3, normalize, prep_ink
@@ -163,16 +170,28 @@ def erase_edge(out, rng, p, lo=0.1, hi=0.4):
     return out
 
 
-def add_long_lines(out, rng, p):
-    """확률 p 로 모든 방향(가로·세로 포함)의 긴 직선 1개, 그 이미지 중 40% 는 1개 더. 두께 1~4px."""
+def _line(out, rng, m, off_max, w_lo, w_hi):
+    """m 이 참인 이미지에 무작위 방향의 긴 직선 하나를 그린다 (중심에서 off_max 이내, 두께 w_lo~w_hi px)."""
     N = len(out)
-    for prob in (p, 0.4 * p):
-        m = rng.random(N) < prob
-        ang = rng.uniform(0, np.pi, N); off = rng.uniform(-22, 22, N)
-        nx, ny = np.cos(ang)[:, None, None], np.sin(ang)[:, None, None]
-        dist = np.abs((_XX[None] - 31.5) * nx + (_YY[None] - 31.5) * ny - off[:, None, None])
-        stroke = np.clip(rng.uniform(1, 4, N)[:, None, None] / 2 + 0.5 - dist, 0, 1)
-        out = np.where(m[:, None, None], np.maximum(out, stroke), out)
+    ang = rng.uniform(0, np.pi, N); off = rng.uniform(-off_max, off_max, N)
+    nx, ny = np.cos(ang)[:, None, None], np.sin(ang)[:, None, None]
+    dist = np.abs((_XX[None] - 31.5) * nx + (_YY[None] - 31.5) * ny - off[:, None, None])
+    stroke = np.clip(rng.uniform(w_lo, w_hi, N)[:, None, None] / 2 + 0.5 - dist, 0, 1)
+    return np.where(m[:, None, None], np.maximum(out, stroke), out)
+
+
+def add_long_lines(out, rng, p, kmax=0, w_lo=1.0, w_hi=4.0):
+    """확률 p 로 모든 방향(가로·세로 포함)의 긴 직선 1개, 그 이미지 중 40% 는 1개 더. 두께 1~4px.
+    (#20) kmax>0 이면: 확률 p 로 고른 이미지에 직선 1~kmax 개, 두께 w_lo~w_hi px
+    (dev A 오답 대부분에 글자 획만큼 굵은 선이 2~4개 지나감)."""
+    N = len(out)
+    if kmax <= 0:                                   # 예전 방식 (난수 순서까지 그대로)
+        for prob in (p, 0.4 * p):
+            out = _line(out, rng, rng.random(N) < prob, 22, 1.0, 4.0)
+        return out
+    sel = rng.random(N) < p; k = rng.integers(1, kmax + 1, N)
+    for i in range(kmax):
+        out = _line(out, rng, sel & (k > i), 26, w_lo, w_hi)
     return out
 
 
@@ -204,13 +223,21 @@ def add_curves_dots(out, rng, p):
     return out
 
 
-def other_noise(out, rng, p_clump, p_gauss):
-    """덩어리(2x2) 솔트앤페퍼 (확률 p_clump, 밀도 3~12%) 와 가우시안 노이즈 (확률 p_gauss, 표준편차 0.05~0.25)."""
+def other_noise(out, rng, p_clump, p_gauss, smax=2):
+    """덩어리(2x2) 솔트앤페퍼 (확률 p_clump, 밀도 3~12%) 와 가우시안 노이즈 (확률 p_gauss, 표준편차 0.05~0.25).
+    (#23) smax>2 이면 덩어리 크기를 이미지마다 2~smax px 네모 중에서 고름 (예전 방식은 smax=2, 난수 순서 그대로)."""
     N = len(out)
     m = rng.random(N) < p_clump
     if m.any():
         dens = rng.uniform(0.03, 0.12, N)[:, None, None]
-        r = np.repeat(np.repeat(rng.random((N, 32, 32)), 2, 1), 2, 2)
+        if smax <= 2:
+            r = np.repeat(np.repeat(rng.random((N, 32, 32)), 2, 1), 2, 2)
+        else:
+            bs = rng.integers(2, smax + 1, N); r = np.empty((N, 64, 64))
+            for b in range(2, smax + 1):
+                k = -(-64 // b); oy, ox = rng.integers(0, b, 2)             # 격자 위치도 조금 흔듦
+                rb = np.repeat(np.repeat(rng.random((N, k + 1, k + 1)), b, 1), b, 2)[:, oy:oy + 64, ox:ox + 64]
+                r = np.where((bs == b)[:, None, None], rb, r)
         cl = np.where(r < dens / 2, 1.0, np.where(r < dens, 0.0, out))
         out = np.where(m[:, None, None], cl, out)
     m = rng.random(N) < p_gauss
@@ -259,6 +286,9 @@ def augment(ink, rng, cfg):
     d = r < cfg["p_dilate"]; e = (r >= cfg["p_dilate"]) & (r < cfg["p_dilate"] + cfg["p_erode"])
     if d.any(): out[d] = _maxf(out[d])
     if e.any(): out[e] = _minf(out[e])
+    if cfg.get("p_dilate2", 0) > 0:                     # (#23) 굵게 한 것 중 일부를 한 번 더 굵게 (더 굵은 필체 대비)
+        d2 = d & (rng.random(N) < cfg["p_dilate2"])
+        if d2.any(): out[d2] = _maxf(out[d2])
     # 4-b) 공지(2026-12-09) 변경점 흉내: 잘림·작은 획·대각선. 설정이 없으면(예전 실험) 건너뜀 → 예전 결과 그대로 재현
     if cfg.get("p_crop", 0) > 0:
         out = crop_shift(out, rng, cfg["p_crop"], cfg.get("crop_lo", 0.1), cfg.get("crop_hi", 0.4))
@@ -269,11 +299,11 @@ def augment(ink, rng, cfg):
     if cfg.get("p_erase", 0) > 0:                       # (#12) 지우는 방식의 잘림
         out = erase_edge(out, rng, cfg["p_erase"], cfg.get("crop_lo", 0.1), cfg.get("crop_hi", 0.4))
     if cfg.get("p_lines", 0) > 0:                       # (#12) 모든 방향의 긴 직선
-        out = add_long_lines(out, rng, cfg["p_lines"])
+        out = add_long_lines(out, rng, cfg["p_lines"], cfg.get("lines_k", 0), cfg.get("lines_wlo", 1.0), cfg.get("lines_whi", 4.0))
     if cfg.get("p_curves", 0) > 0:                      # (#12) 곡선·점
         out = add_curves_dots(out, rng, cfg["p_curves"])
     if cfg.get("p_clump", 0) > 0 or cfg.get("p_gauss", 0) > 0:   # (#12) 다른 모양의 노이즈
-        out = other_noise(out, rng, cfg.get("p_clump", 0), cfg.get("p_gauss", 0))
+        out = other_noise(out, rng, cfg.get("p_clump", 0), cfg.get("p_gauss", 0), cfg.get("clump_smax", 2))
     # 5) 솔트앤페퍼 노이즈 다시 뿌리기: 이미지마다 밀도 0~noise, 절반은 검은 점(잉크), 절반은 흰 점(구멍)
     dens = rng.uniform(0, cfg["noise"], N)[:, None, None]
     u = rng.random(out.shape)
