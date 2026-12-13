@@ -21,7 +21,7 @@
     (dev A 오답 대부분에 글자 획만큼 굵은 긴 선이 지나가서 넣음, 실험 #20·#21)
 """
 import numpy as np
-from prep import bilinear, median3, normalize, prep_ink
+from prep import bilinear, median3, normalize, prep_ink, width_shift, width_norm, add_skel, thin
 
 
 def _maxf(a):
@@ -36,6 +36,24 @@ def _minf(a):
     p = np.pad(a, ((0, 0), (1, 1), (1, 1)))
     H, W = a.shape[1:]
     return np.min([p[:, i:i + H, j:j + W] for i in range(3) for j in range(3)], 0)
+
+
+def redraw_strokes(out, rng, p):
+    """(2026-12-13 #57) 글씨체 바꾸기 흉내: p 확률로 고른 이미지의 획을 1픽셀 뼈대로 깎은 뒤 1~3번 굵게 다시 그림 (4번은 고리 안이 메워져 뺌).
+    폰트마다 다른 획 끝·굵기·모서리 모양을 지우고 새 굵기로 그려 "처음 보는 폰트" 에 덜 의존하게 하려는 것.
+    뼈대가 거의 없으면 (잉크 20픽셀 미만) 원래 이미지를 그대로 둔다."""
+    sel = np.nonzero(rng.random(len(out)) < p)[0]
+    if len(sel) == 0:
+        return out
+    k = rng.integers(1, 4, len(sel))
+    sk = thin(out[sel] > 0.5).astype(np.float32)
+    new = sk.copy()
+    for t in range(1, 4):
+        m = k >= t
+        if m.any(): new[m] = _maxf(new[m])
+    ok = sk.sum((1, 2)) >= 20
+    out = out.copy(); out[sel[ok]] = new[ok]
+    return out
 
 
 _YY, _XX = np.mgrid[0:64, 0:64].astype(np.float32)
@@ -276,6 +294,8 @@ def augment(ink, rng, cfg):
         for s in (sy, sx):
             coarse = rng.normal(0, cfg["elastic"], (N, 5, 5)).astype(np.float32)  # 격자점마다 무작위 밀림
             s += M @ coarse @ M.T                                                  # 64×64 의 부드러운 변위장
+    if cfg.get("p_redraw", 0) > 0:                     # (#57) 뼈대로 깎아 새 굵기로 다시 그리기 (변형 전 64 원본에서)
+        ink = redraw_strokes(ink, rng, cfg["p_redraw"])
     out = bilinear(ink, sy.astype(np.float32), sx.astype(np.float32))
     if cfg.get("p_persp", 0) > 0:                       # (#12) 원근 + 사인파 휘기
         out = perspective_bend(out, rng, cfg["p_persp"])
@@ -323,6 +343,14 @@ def augment_and_prep(ink, rng, cfg, S, R, workers=12, chunk=500, **pk):
 
     def job(k):
         r = np.random.default_rng(seeds[k]); part = ink[k * chunk:(k + 1) * chunk]
-        return prep_ink(augment(part, r, cfg), S, R, **pk)   # 예측 때와 같은 전처리 (prep.prep_ink)
+        if cfg.get("p_wjit", 0) <= 0:
+            return prep_ink(augment(part, r, cfg), S, R, **pk)   # 예측 때와 같은 전처리 (prep.prep_ink)
+        # (#41) 정규화된 화면에서 획 굵기 흔들기 → 그 뒤에 (켜져 있으면) 굵기 정규화. 순서: 흔들기 → 정규화 (예측 때는 정규화만)
+        wn = pk.get("wnorm", 0.0)
+        P = prep_ink(augment(part, r, cfg), S, R, **dict(pk, wnorm=0.0, skel=False))
+        n = len(P); a = np.where(r.random(n) < cfg["p_wjit"], r.uniform(-cfg["wjit"], cfg["wjit"], n), 0.0)
+        P = width_shift(P, a)
+        P = width_norm(P, wn) if wn else P
+        return add_skel(P) if pk.get("skel") else P
     with ThreadPoolExecutor(workers) as ex:
         return np.concatenate(list(ex.map(job, range(len(seeds)))), 0)

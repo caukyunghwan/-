@@ -223,23 +223,25 @@ def stroke_norm(P, width=1):
 
 
 def preprocess(X, S=32, R=7.0, chunk=2000, robust=False, med=1, deskew=False, slant=False, aspect=0.0,
-               dethin=False, stroke=0):
+               dethin=False, stroke=0, wnorm=0.0, skel=False):
     """X [N,4096] (1=흰 배경) -> [N,S,S] float32 (잉크=1).
 
     메모리를 아끼려고 2000장씩 나눠 처리한다. 학습·예측 모두 R=6.5 를 넘겨서 쓴다 (기본값 7.0 은 안 쓰임).
     robust: moments 설명 참고. med: 미디언 필터를 몇 번 걸지 (노이즈가 아주 강할 때 2).
     deskew: 회전 정규화, slant·aspect: 기울임·종횡비 정규화 (normalize 설명),
     dethin: 가는 선 지우기 (remove_thin), stroke: 0 이면 끔, 1 이상이면 획 굵기 통일 (stroke_norm 의 width).
+    wnorm: 0 이면 끔, 양수면 획 굵기 정규화의 목표 굵기 (width_norm, 2026-12-11 #40).
+    skel: True 면 [N,S,S,2] (원본 + 뼈대 채널, add_skel, 2026-12-11 #43). 기본은 [N,S,S].
     기본값(robust=False, med=1)이면 2026-12-08 제출 모델과 똑같이 처리한다.
     """
     X = np.asarray(X, np.float32).reshape(-1, 64, 64)
     out = []
     for s in range(0, len(X), chunk):
-        out.append(prep_ink(1.0 - X[s:s + chunk], S, R, robust, med, deskew, slant, aspect, dethin, stroke))
+        out.append(prep_ink(1.0 - X[s:s + chunk], S, R, robust, med, deskew, slant, aspect, dethin, stroke, wnorm, skel))
     return np.concatenate(out, 0)
 
 
-def prep_ink(ink, S=32, R=7.0, robust=False, med=1, deskew=False, slant=False, aspect=0.0, dethin=False, stroke=0):
+def prep_ink(ink, S=32, R=7.0, robust=False, med=1, deskew=False, slant=False, aspect=0.0, dethin=False, stroke=0, wnorm=0.0, skel=False):
     """잉크맵 [N,64,64] (잉크=1) → [N,S,S]. preprocess 와 학습 증강(aug.augment_and_prep)이 같이 쓰는 처리 순서:
     미디언 med 번 → (가는 선 지우기) → 위치·크기(·회전·기울임·종횡비) 정규화 → (획 굵기 통일)."""
     for _ in range(med):
@@ -249,4 +251,42 @@ def prep_ink(ink, S=32, R=7.0, robust=False, med=1, deskew=False, slant=False, a
     P = normalize(ink, S, R, robust, deskew, slant, aspect)
     if stroke:
         P = stroke_norm(P, stroke)
+    if wnorm:
+        P = width_norm(P, wnorm)
+    if skel:
+        P = add_skel(P)
     return P
+
+
+def add_skel(P):
+    """(2026-12-11 #43) 2채널 입력: [N,S,S] → [N,S,S,2] = (원본, 1픽셀 뼈대). 원본은 그대로 두고 굵기와 상관없는 뼈대를 옆 채널로 더함
+    (#17 은 원본을 뼈대로 바꿔 모양 정보를 잃어 기각). 뼈대는 0.5 기준 흑백에서 Zhang-Suen (thin)."""
+    return np.stack([P, thin(P > 0.5).astype(np.float32)], -1)
+
+
+def stroke_width(P):
+    """(2026-12-11 #40) 이미지마다 평균 획 굵기(픽셀) 추정: 2 × 잉크 넓이 / 가장자리 픽셀 수.
+    굵기 w·길이 L 인 획이면 넓이 ≈ wL, 가장자리(4이웃 중 하나라도 빈 잉크 픽셀) ≈ 2L → w.
+    뼈대(thin)보다 훨씬 빠르고, 0.5 기준 흑백에서 잰다."""
+    b = P > 0.5
+    p = np.pad(b, ((0, 0), (1, 1), (1, 1)))
+    inner = b & p[:, :-2, 1:-1] & p[:, 2:, 1:-1] & p[:, 1:-1, :-2] & p[:, 1:-1, 2:]
+    area = b.sum((1, 2)); edge = area - inner.sum((1, 2))
+    return np.where(area >= 5, 2.0 * area / np.maximum(edge, 1), np.nan)
+
+
+def width_shift(P, a):
+    """(2026-12-11 #40·#41) 이미지마다 획 굵기를 a [N] (-1~1) 만큼 바꾼다. +1 = 3x3 팽창 한 번(약 +2px), -1 = 3x3 침식 한 번.
+    그 사이 값은 원본과 팽창(침식) 결과를 회색조로 섞음 → 부드럽게 일부만 굵게·얇게."""
+    a = np.asarray(a, np.float32)[:, None, None]
+    up = _max3(P); dn = _min3(P)
+    return np.where(a >= 0, P + a * (up - P), P - a * (dn - P)).astype(np.float32)
+
+
+def width_norm(P, target):
+    """(2026-12-11 #40) 획 굵기 정규화: 잰 굵기 w 가 target 에서 벗어난 만큼만 굵게·얇게 (최대 3x3 한 번, a = (target - w)/2).
+    #17 (뼈대 → 다시 굵히기)은 글자 모양을 망가뜨려 기각 → 이번엔 뼈대 없이 이미지 자체를 조금만 바꾼다.
+    target 은 train 굵기 중앙값으로 정함 (dev 에 맞추지 않음). 잉크가 거의 없으면 그대로."""
+    w = stroke_width(P)
+    a = np.where(np.isnan(w), 0.0, np.clip((target - np.nan_to_num(w)) / 2.0, -1.0, 1.0))
+    return width_shift(P, a)

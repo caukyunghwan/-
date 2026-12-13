@@ -103,6 +103,20 @@ def forward(spec, p, x, train=False, rng=None, cache=None):
             m = xr.max(axis=(2, 4))
             if cache is not None: cache[i] = (xr == m[:, :, None, :, None, :])  # 최대값이었던 자리 표시
             x = m
+        elif t == "mix":
+            # (2026-12-13 #56) MixStyle: 학습 때만, layer[1] 확률로 이미지마다 채널별 평균·표준편차(= 글씨 "스타일")를
+            #   같은 조각 안 다른 이미지의 것과 무작위 비율 λ~U(0,1) 로 섞음 → 처음 보는 폰트 스타일에 덜 민감하게.
+            #   평균·표준편차는 상수로 취급(기울기 안 흘림, 원 논문과 같음) → 역전파는 배율 (σ_mix/σ) 만 곱하면 됨.
+            #   예측 때는 아무것도 안 함 (submission.py 는 모르는 층을 건너뜀).
+            if train and float(rng.random()) < layer[1]:
+                N = x.shape[0]
+                mu = x.mean(axis=(1, 2), keepdims=True); sig = np.sqrt(x.var(axis=(1, 2), keepdims=True) + 1e-6)
+                perm = rng.random(N).argsort()
+                lam = rng.random((N, 1, 1, 1)).astype(x.dtype)
+                mu2 = lam * mu + (1 - lam) * mu[perm]; sig2 = lam * sig + (1 - lam) * sig[perm]
+                scale = sig2 / sig
+                if cache is not None: cache[i] = scale
+                x = (x - mu) * scale + mu2
         elif t == "gap":
             if cache is not None: cache[i] = x.shape
             x = x.mean(axis=(1, 2))
@@ -139,6 +153,8 @@ def backward(spec, p, cache, dout):
             dout = dout @ p[f"{i}_W"].T
         elif t == "drop":
             if i in cache: dout = dout * cache[i]       # 꺼졌던 자리는 기울기도 0
+        elif t == "mix":
+            if i in cache: dout = dout * cache[i]       # (#56) 평균·표준편차를 상수로 보면 x → (x-μ)·s + μ2 의 미분은 s
         elif t == "flat":
             dout = dout.reshape(cache[i])
         elif t == "gap":

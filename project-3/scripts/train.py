@@ -16,6 +16,12 @@ dev 데이터는 학습에도 설계 판단에도 쓰지 않는다.
 v5 제출 모델 (e34, 2026-12-11) 재현 명령 — 4배 모델 + 굵은 선·덩어리·두 번 굵게 증강 + EMA, 100에폭:
   python3.14t scripts/train.py e34_c3x4_blocks_thick_ema_full_ep100 arch=c3x4 epochs=100 holdout=0 ema=0.999     aug_rot=50 aug_shear=0.6 aug_aspect=0.6 aug_noise=0.45 aug_p_crop=0.15 aug_p_erase=0.15 aug_p_diag=0.15     aug_p_strokes=0.2 aug_p_curves=0.2 aug_p_persp=0.3 aug_p_blurthr=0.25 aug_p_gauss=0.15 prep_robust=1 prep_med=2     aug_p_lines=0.4 aug_lines_k=4 aug_lines_wlo=2 aug_lines_whi=7 aug_p_clump=0.3 aug_clump_smax=5     aug_p_dilate=0.35 aug_p_dilate2=0.4
   (Intel i5-1340P CPU, free-threaded Python 3.14, 에폭당 약 5~7분, 100에폭 약 11.5시간)
+
+v7 제출 모델 (e36, 2026-12-13) 재현 명령 — v5 설정 + 해상도 40 (R 8.1) + 기울임 펴기·종횡비 정규화 0.5, 150에폭:
+  python3.14t scripts/train.py e36_c3x4_ema_s40_aspect_full_ep150 arch=c3x4 epochs=150 holdout=0 ema=0.999 S=40 R=8.1 prep_slant=1 prep_aspect=0.5     aug_rot=50 aug_shear=0.6 aug_aspect=0.6 aug_noise=0.45 aug_p_crop=0.15 aug_p_erase=0.15 aug_p_diag=0.15     aug_p_strokes=0.2 aug_p_curves=0.2 aug_p_persp=0.3 aug_p_blurthr=0.25 aug_p_gauss=0.15 prep_robust=1 prep_med=2     aug_p_lines=0.4 aug_lines_k=4 aug_lines_wlo=2 aug_lines_whi=7 aug_p_clump=0.3 aug_clump_smax=5     aug_p_dilate=0.35 aug_p_dilate2=0.4
+  제출 파일은 가중치를 float16 으로 저장 (31.5MB → 15.7MB, 예측은 float32 와 같음): py scripts/build_submission.py e36_c3x4_ema_s40_aspect_full_ep150 notta fp16 v7
+  (같은 PC, 전원 연결 때 에폭당 약 7.5~9분 → 150에폭 약 20시간, 배터리로는 에폭당 약 18분. ckpt=1 이라 끊겨도 같은 명령으로 이어짐)
+  참고: EMA 계수는 min(0.999, (1+스텝)/(10+스텝)) 이라 0.999 는 약 9,000스텝(이 설정에서 116에폭)부터 쓰인다.
 """
 import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # 스레드 데이터 병렬을 쓰므로 BLAS 는 1개
@@ -37,7 +43,11 @@ AUG = dict(rot=30, scale=0.25, aspect=0.15, shear=0.2, shift=4, elastic=1.5,
            # 2026-12-10 (#20) 굵은 직선 여러 개 (lines_k=0 이면 예전 방식 그대로)
            lines_k=0, lines_wlo=1.0, lines_whi=4.0,
            # 2026-12-10 (#23) 덩어리 노이즈 크기 2~clump_smax px, 굵게 한 것 중 일부 한 번 더 (0 이면 예전 그대로)
-           clump_smax=2, p_dilate2=0.0)
+           clump_smax=2, p_dilate2=0.0,
+           # 2026-12-11 (#41) 정규화된 S×S 화면에서 획 굵기 흔들기: p_wjit 확률로 a~U(-wjit,wjit) 만큼 굵게·얇게 (0 이면 끔)
+           p_wjit=0.0, wjit=1.0,
+           # 2026-12-13 (#57) 뼈대로 깎아 1~3번 굵게 다시 그리기 (0 이면 끔)
+           p_redraw=0.0)
 # 모델 구조 목록. 최종 모델은 "c3" (32×32 입력 → 합성곱 6층 → FC 2층, 파라미터 820,094개).
 # "small" 은 만들어 두었지만 실험에 쓰지 않았다.
 ARCH = {
@@ -67,6 +77,21 @@ ARCH = {
              ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",),
              ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("pool",),
              ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # (12/13 #56) c3x4 + MixStyle (첫째·둘째 블록 뒤, 확률 0.5): 처음 보는 폰트 스타일 대응. 예측 때는 c3x4 와 같은 계산, 크기 같음
+    "c3x4m": [("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",), ("mix", 0.5),
+              ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",), ("mix", 0.5),
+              ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("pool",),
+              ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # (12/12 #47) c3x4 의 flatten 대신 전역 평균 풀링(gap): 위치마다의 가중치가 없어져 위치·크기 변화에 덜 민감, 모델 크기도 작아짐
+    "c3x4g": [("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",),
+              ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",),
+              ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("pool",),
+              ("gap",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # (12/12 #48) c3x4 와 같고 드롭아웃만 0.4/0.3 → 0.2/0.1 (학습 정확도가 80% 안팎이라 규제가 지나칠 수 있음)
+    "c3x4d": [("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",),
+              ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",),
+              ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("pool",),
+              ("flat",), ("drop", 0.2), ("fc", 256), ("bn",), ("relu",), ("drop", 0.1), ("fc", 30)],
     "small": [("conv", 16), ("bn",), ("relu",), ("pool",), ("conv", 32), ("bn",), ("relu",), ("pool",),
               ("conv", 64), ("bn",), ("relu",), ("pool",), ("flat",), ("drop", 0.3), ("fc", 128), ("relu",), ("fc", 30)],
 }
@@ -75,7 +100,8 @@ ARCH = {
 #   S·R 은 전처리 출력 크기와 정규화 반경. 실험에서는 모두 epochs=20 으로 돌렸다 (기본값 40 은 안 씀).
 CFG = dict(arch="c3", epochs=40, batch=128, shards=8, lr=2e-3, wd=5e-4, smooth=0.1, S=32, R=6.5, seed=0, ema=0.0,
            aug=1, holdout=1, prep_robust=0, prep_med=1, prep_deskew=0,
-           prep_slant=0, prep_aspect=0.0, prep_dethin=0, prep_stroke=0,
+           prep_slant=0, prep_aspect=0.0, prep_dethin=0, prep_stroke=0, prep_wnorm=0.0, prep_skel=0, ft_epochs=0, ft_scale=0.5,
+           ckpt=1,   # (12/12) 1 = 에폭마다 tmp/runs/이름/ckpt.pkl 저장, 같은 이름으로 다시 실행하면 이어서 학습
            # split: holdout=1 일 때 쓸 분할 파일 tmp/{split}.npz. "style_split" = 필체 묶음 떼어 내기 (near 대응)
            split="val_split", **{f"aug_{k}": v for k, v in AUG.items()})
 
@@ -86,9 +112,21 @@ def load(n):
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
+_RANGE_KEYS = ("rot", "scale", "aspect", "shear", "shift", "elastic", "noise")
+
+
+def aug_for_epoch(aug, cfg, ep):
+    """(2026-12-11 #44) 마지막 ft_epochs 에폭은 증강을 약하게: 확률(p_*)과 변형 범위(회전·크기·종횡비·기울임·이동·탄성·노이즈)에 ft_scale 을 곱함.
+    ft_epochs=0 (기본) 이면 항상 원래 증강 → 예전 실험 그대로."""
+    if cfg["ft_epochs"] <= 0 or ep < cfg["epochs"] - cfg["ft_epochs"]:
+        return aug
+    return {k: (v * cfg["ft_scale"] if (k.startswith("p_") or k in _RANGE_KEYS) else v) for k, v in aug.items()}
+
+_inp = lambda a: a[..., None] if a.ndim == 3 else a   # (#43) [N,S,S] → [N,S,S,1], 2채널 [N,S,S,2] 는 그대로
+
 
 def logits(spec, p, X, bs=500):
-    return np.concatenate([forward(spec, p, X[s:s + bs, ..., None]) for s in range(0, len(X), bs)])
+    return np.concatenate([forward(spec, p, _inp(X[s:s + bs])) for s in range(0, len(X), bs)])
 
 
 def main():
@@ -97,15 +135,21 @@ def main():
         k, v = kv.split("="); cfg[k] = type(CFG[k])(v)
     aug = {k: cfg[f"aug_{k}"] for k in AUG}
     out = os.path.join(ROOT, "tmp", "runs", name); os.makedirs(out, exist_ok=True)
-    logf = open(os.path.join(out, "log.txt"), "w", encoding="utf-8")
+    # (12/12) 이어하기: 에폭마다 ckpt.pkl 에 학습 상태를 저장. 같은 이름으로 다시 실행하면 거기서부터 이어서 학습.
+    ckpt_path = os.path.join(out, "ckpt.pkl")
+    ck = pickle.load(open(ckpt_path, "rb")) if os.path.exists(ckpt_path) else None
+    if ck is not None and ck["cfg"] != cfg:
+        raise SystemExit("ckpt.pkl 의 설정이 지금 인자와 다름 → 이어하지 않음")
+    logf = open(os.path.join(out, "log.txt"), "a" if ck else "w", encoding="utf-8")
     def log(s):
         print(s, flush=True); logf.write(s + "\n"); logf.flush()
-    log(json.dumps(cfg, ensure_ascii=False))
+    log(json.dumps(cfg, ensure_ascii=False) if ck is None else f"resume from ep {ck['ep']} ({time.strftime('%m-%d %H:%M')})")
     rng = np.random.default_rng(cfg["seed"])
     Xtr, ytr = load("train")
     S, R = cfg["S"], cfg["R"]
     PK = dict(robust=bool(cfg["prep_robust"]), med=cfg["prep_med"], deskew=bool(cfg["prep_deskew"]),
-              slant=bool(cfg["prep_slant"]), aspect=cfg["prep_aspect"], dethin=bool(cfg["prep_dethin"]), stroke=cfg["prep_stroke"])   # 전처리 옵션 (prep.preprocess 설명)
+              slant=bool(cfg["prep_slant"]), aspect=cfg["prep_aspect"], dethin=bool(cfg["prep_dethin"]), stroke=cfg["prep_stroke"],
+              wnorm=cfg["prep_wnorm"], skel=bool(cfg["prep_skel"]))   # 전처리 옵션 (prep.preprocess 설명)
     val = {}
     if cfg["holdout"]:
         sp = np.load(os.path.join(ROOT, "tmp", f"{cfg['split']}.npz"))
@@ -122,14 +166,18 @@ def main():
     # 증강을 끈 실험(#3)에서는 전처리만 한 이미지를 매 에폭 그대로 쓴다
     Ptr_clean = preprocess(Xtr, S, R, **PK) if not cfg["aug"] else None
     spec = ARCH[cfg["arch"]]
-    p = init_params(spec, (S, S, 1), rng)
+    p = init_params(spec, (S, S, 2 if PK["skel"] else 1), rng)
     opt = AdamW(p, lr=cfg["lr"], wd=cfg["wd"])
     N = len(ytr); steps = cfg["epochs"] * ((N + cfg["batch"] - 1) // cfg["batch"]); step = 0
     pool = ThreadPoolExecutor(cfg["shards"])
     E = None   # (#32) EMA 가중치 (cfg ema>0 일 때만)
-    for ep in range(cfg["epochs"]):
+    ep0 = 0
+    if ck is not None:   # 저장해 둔 상태로 되돌림 (난수 상태까지 → 끊기지 않은 실행과 같은 증강·배치 순서)
+        p, E, step, ep0 = ck["p"], ck["E"], ck["step"], ck["ep"]
+        opt.m, opt.v, opt.t = ck["m"], ck["v"], ck["t"]; rng.bit_generator.state = ck["rng"]
+    for ep in range(ep0, cfg["epochs"]):
         t0 = time.time()
-        P = augment_and_prep(inkb, rng, aug, S, R, **PK) if cfg["aug"] else Ptr_clean
+        P = augment_and_prep(inkb, rng, aug_for_epoch(aug, cfg, ep), S, R, **PK) if cfg["aug"] else Ptr_clean
         idx = rng.permutation(N); tl = 0; tc = 0
         for s in range(0, N, cfg["batch"]):
             bi = idx[s:s + cfg["batch"]]
@@ -144,7 +192,7 @@ def main():
             # 8개 기울기를 그냥 더했을 때 "배치 128장 전체의 평균 기울기" 가 된다.
             def job(k):
                 r = np.random.default_rng(rng_seeds[k]); c = {}; sb = parts[k]
-                lo = forward(spec, p, P[sb][..., None], train=True, rng=r, cache=c)
+                lo = forward(spec, p, _inp(P[sb]), train=True, rng=r, cache=c)
                 loss, d = softmax_ce(lo, ytr[sb], cfg["smooth"])
                 return c, backward(spec, p, c, d.astype(np.float32) * (len(sb) / len(bi))), loss * len(sb), (lo.argmax(1) == ytr[sb]).sum()
             rng_seeds = rng.integers(0, 2**31, len(parts))   # 조각별 드롭아웃 난수 시드 (재현 가능하게)
@@ -167,6 +215,10 @@ def main():
             nll = -(z[np.arange(len(yv)), yv] - np.log(np.exp(z).sum(1))).mean()
             msg += f" {n} {(z.argmax(1) == yv).mean():.4f} nll {nll:.3f}"
         log(msg + f" lr {lr:.2e} {time.time() - t0:.0f}s")
+        if cfg["ckpt"]:   # 임시 파일에 쓴 뒤 바꿔치기 → 저장 중에 끊겨도 예전 ckpt 는 남음
+            with open(ckpt_path + ".tmp", "wb") as f:
+                pickle.dump(dict(cfg=cfg, p=p, E=E, step=step, ep=ep + 1, m=opt.m, v=opt.v, t=opt.t, rng=rng.bit_generator.state), f)
+            os.replace(ckpt_path + ".tmp", ckpt_path)
     # 저장 형식 = submission.py 가 읽는 형식 (spec, 전처리 크기 S·R, 가중치, 학습 설정)
     model = dict(spec=spec, S=S, R=R, params=E if E is not None else p, cfg=cfg, **PK)   # EMA 를 켰으면 평균 가중치를 저장
     with open(os.path.join(out, "model.pkl"), "wb") as f: pickle.dump(model, f)
