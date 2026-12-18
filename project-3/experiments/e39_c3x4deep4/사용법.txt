@@ -1,6 +1,6 @@
 ﻿챌린지 3 · e39 이어 학습 (동기 데스크톱용)
 
-이 폴더는 블록마다 합성곱 4개짜리 CNN (e39) 을 1에폭까지 학습한 상태입니다 (12/18 14:24 저장).
+이 폴더는 블록마다 합성곱 4개짜리 CNN (e39) 을 2에폭까지 학습한 상태입니다 (12/18 15:42 저장).
 NumPy 만으로 CPU 에서 학습합니다 (GPU 안 씀).
 
 [1단계] Python 3.14 free-threaded 설치 (한 번만)
@@ -23,8 +23,8 @@ NumPy 만으로 CPU 에서 학습합니다 (GPU 안 씀).
 
 [3단계] 실행
   - 이 폴더의 run_e39.cmd 를 더블클릭
-  - 첫 줄에 "resume from ep 1" 이 나오면 정상 (1에폭 다음부터 이어 학습)
-  - 에폭이 끝날 때마다 "ep   2 loss … 1234s" 같은 줄이 찍힘 (마지막 숫자 = 그 에폭에 걸린 초)
+  - 첫 줄에 "resume from ep 2" 가 나오면 정상 (2에폭 다음부터 이어 학습)
+  - 에폭이 끝날 때마다 "ep   3 loss … 1234s" 같은 줄이 찍힘 (마지막 숫자 = 그 에폭에 걸린 초)
   - 검은 창을 닫으면 학습이 멈춥니다. 멈춰도 run_e39.cmd 를 다시 실행하면 마지막 저장 에폭부터 이어집니다.
   - 기록은 train_log.txt 와 tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\log.txt 에 남습니다.
 
@@ -34,5 +34,5 @@ NumPy 만으로 CPU 에서 학습합니다 (GPU 안 씀).
   - 진행 상황은 tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\log.txt 를 캡처해서 보내 주시면 됩니다.
 
 들어 있는 것: scripts\ (학습 코드 4개), data\ (빈 폴더 → train.npz 직접 넣기),
-tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ (1에폭 저장 상태. GitHub 파일 한도 100MB 때문에 ckpt.pkl 을 조각 3개로 나눔 → run_e39.cmd 가 처음 실행 때 자동으로 합침),
+tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ (2에폭 저장 상태. GitHub 파일 한도 100MB 때문에 ckpt.pkl 을 조각 3개로 나눔 → run_e39.cmd 가 처음 실행 때 자동으로 합침),
 run_e39.cmd, 사용법.txt

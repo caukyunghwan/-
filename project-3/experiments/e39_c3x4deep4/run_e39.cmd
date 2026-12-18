@@ -8,7 +8,7 @@ py -3.14t -c "import numpy" 2>nul
 if errorlevel 1 goto nopy
 if exist "tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ckpt.pkl" goto data
 echo 저장 상태 조각을 합치는 중...
-py -3.14t -c "import glob,hashlib; fs=sorted(glob.glob(r'tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ckpt.pkl.part*'),key=lambda s:int(s.rsplit('part',1)[1])); b=b''.join(open(f,'rb').read() for f in fs); assert hashlib.md5(b).hexdigest()=='d2e5f1dfa6c33dd2dcd33a5cc9e3fc76', 'ckpt 조각이 깨짐'; open(r'tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ckpt.pkl','wb').write(b); print('합침', len(b))"
+py -3.14t -c "import glob,hashlib; fs=sorted(glob.glob(r'tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ckpt.pkl.part*'),key=lambda s:int(s.rsplit('part',1)[1])); b=b''.join(open(f,'rb').read() for f in fs); assert hashlib.md5(b).hexdigest()=='992f38ca679215323a9e1a0f31a46388', 'ckpt 조각이 깨짐'; open(r'tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ckpt.pkl','wb').write(b); print('합침', len(b))"
 if errorlevel 1 goto bad
 :data
 py -3.14t -c "import hashlib,sys; h=hashlib.md5(open(r'data\train.npz','rb').read()).hexdigest(); sys.exit(0 if h=='31a7bffb25954a615472506d674e5d6a' else 1)" 2>nul
