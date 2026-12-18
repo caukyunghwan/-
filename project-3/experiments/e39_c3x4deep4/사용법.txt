@@ -1,0 +1,38 @@
+﻿챌린지 3 · e39 이어 학습 (동기 데스크톱용)
+
+이 폴더는 블록마다 합성곱 4개짜리 CNN (e39) 을 1에폭까지 학습한 상태입니다 (12/18 14:24 저장).
+NumPy 만으로 CPU 에서 학습합니다 (GPU 안 씀).
+
+[1단계] Python 3.14 free-threaded 설치 (한 번만)
+  1. https://www.python.org/downloads/ 에서 Python 3.14 Windows installer (64-bit) 받기
+  2. 설치 첫 화면에서 "Customize installation" → 다음 화면에서
+     "Download free-threaded binaries (experimental)" 체크 → 설치
+  3. 명령 프롬프트(cmd) 를 열고:
+       py -3.14t -m pip install numpy
+  4. 확인:  py -3.14t -c "import numpy, sys; print(sys.version, numpy.__version__)"
+     → "free-threading build" 가 보이면 됨
+  (free-threaded 판이 아니면 여러 스레드가 동시에 못 돌아 훨씬 느립니다)
+
+[1-2단계] 학습 데이터 넣기
+  - 수업에서 받은 챌린지 3 의 train.npz (약 22MB) 를 이 폴더의 data\ 안에 복사 (data\train.npz)
+  - GitHub 에는 데이터를 올리지 않았습니다. run_e39.cmd 가 파일이 같은지 (md5 31a7bffb25954a615472506d674e5d6a) 확인합니다.
+
+[2단계] 전원 설정
+  - 설정 → 시스템 → 전원 → "화면 끄기"는 상관없지만 "절전 모드"(잠자기)는 "안 함"으로
+  - 전원 모드는 "최고 성능"
+
+[3단계] 실행
+  - 이 폴더의 run_e39.cmd 를 더블클릭
+  - 첫 줄에 "resume from ep 1" 이 나오면 정상 (1에폭 다음부터 이어 학습)
+  - 에폭이 끝날 때마다 "ep   2 loss … 1234s" 같은 줄이 찍힘 (마지막 숫자 = 그 에폭에 걸린 초)
+  - 검은 창을 닫으면 학습이 멈춥니다. 멈춰도 run_e39.cmd 를 다시 실행하면 마지막 저장 에폭부터 이어집니다.
+  - 기록은 train_log.txt 와 tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\log.txt 에 남습니다.
+
+[4단계] 결과 보내기
+  - 200에폭이 끝나면 tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\model.pkl (약 56MB) 이 생깁니다 → 이 파일을 보내 주세요.
+  - 중간에 멈추라고 하면 창을 닫고 tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ckpt.pkl (약 225MB) 과 log.txt 를 보내 주세요.
+  - 진행 상황은 tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\log.txt 를 캡처해서 보내 주시면 됩니다.
+
+들어 있는 것: scripts\ (학습 코드 4개), data\ (빈 폴더 → train.npz 직접 넣기),
+tmp\runs\e39_c3x4deep4_ema_s40_aspect_full_ep200\ (1에폭 저장 상태. GitHub 파일 한도 100MB 때문에 ckpt.pkl 을 조각 3개로 나눔 → run_e39.cmd 가 처음 실행 때 자동으로 합침),
+run_e39.cmd, 사용법.txt

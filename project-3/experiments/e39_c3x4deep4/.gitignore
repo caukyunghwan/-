@@ -1,0 +1,6 @@
+data/*.npz
+tmp/runs/*/ckpt.pkl
+tmp/runs/*/ckpt.pkl.tmp
+tmp/runs/*/model.pkl
+train_log.txt
+__pycache__/

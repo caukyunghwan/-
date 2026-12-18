@@ -22,6 +22,16 @@ v7 제출 모델 (e36, 2026-12-13) 재현 명령 — v5 설정 + 해상도 40 (R
   제출 파일은 가중치를 float16 으로 저장 (31.5MB → 15.7MB, 예측은 float32 와 같음): py scripts/build_submission.py e36_c3x4_ema_s40_aspect_full_ep150 notta fp16 v7
   (같은 PC, 전원 연결 때 에폭당 약 7.5~9분 → 150에폭 약 20시간, 배터리로는 에폭당 약 18분. ckpt=1 이라 끊겨도 같은 명령으로 이어짐)
   참고: EMA 계수는 min(0.999, (1+스텝)/(10+스텝)) 이라 0.999 는 약 9,000스텝(이 설정에서 116에폭)부터 쓰인다.
+
+v8 제출 모델 (e38, 2026-12-17) 재현 명령 — v7 설정에서 모델만 깊게 (c3x4deep: 블록마다 합성곱 3개) + 200에폭:
+  python3.14t scripts/train.py e38_c3x4deep_ema_s40_aspect_full_ep200 arch=c3x4deep epochs=200 holdout=0 ema=0.999 S=40 R=8.1 prep_slant=1 prep_aspect=0.5     aug_rot=50 aug_shear=0.6 aug_aspect=0.6 aug_noise=0.45 aug_p_crop=0.15 aug_p_erase=0.15 aug_p_diag=0.15     aug_p_strokes=0.2 aug_p_curves=0.2 aug_p_persp=0.3 aug_p_blurthr=0.25 aug_p_gauss=0.15 prep_robust=1 prep_med=2     aug_p_lines=0.4 aug_lines_k=4 aug_lines_wlo=2 aug_lines_whi=7 aug_p_clump=0.3 aug_clump_smax=5     aug_p_dilate=0.35 aug_p_dilate2=0.4 seed=0
+  제출 파일 (float16, 43.9MB → 20.9MB): py scripts/build_submission.py e38_c3x4deep_ema_s40_aspect_full_ep200 notta fp16 v8
+  (같은 PC, 에폭당 약 15~21분 → 200에폭 약 60시간 (12/14 21:24 ~ 12/17 09:56), 중간에 최대 절전 한 번 있었으나 프로세스가 살아 그대로 이어짐)
+
+v9 후보 모델 (e38_re, 2026-12-18) 재현 명령 — v8(e38) 가중치에서 이어서 50에폭 더 (학습률 다시 올려 0.0005 부터 코사인으로 내림, 시드 1). 나머지 설정은 v8 과 같음:
+  python3.14t scripts/train.py e38re_c3x4deep_ema_s40_aspect_full_re50_lr5e4 arch=c3x4deep epochs=50 holdout=0 ema=0.999 S=40 R=8.1 prep_slant=1 prep_aspect=0.5     aug_rot=50 aug_shear=0.6 aug_aspect=0.6 aug_noise=0.45 aug_p_crop=0.15 aug_p_erase=0.15 aug_p_diag=0.15     aug_p_strokes=0.2 aug_p_curves=0.2 aug_p_persp=0.3 aug_p_blurthr=0.25 aug_p_gauss=0.15 prep_robust=1 prep_med=2     aug_p_lines=0.4 aug_lines_k=4 aug_lines_wlo=2 aug_lines_whi=7 aug_p_clump=0.3 aug_clump_smax=5     aug_p_dilate=0.35 aug_p_dilate2=0.4 seed=1 lr=0.0005 init=tmp/runs/e38_c3x4deep_ema_s40_aspect_full_ep200/model.pkl
+  제출 파일 (float16, 20.9MB): py scripts/build_submission.py e38re_c3x4deep_ema_s40_aspect_full_re50_lr5e4 notta fp16 v9
+  (같은 PC, 에폭당 약 16~40분 (전원 설정에 따라) → 50에폭, 12/17 09:56 ~ 12/18 04:37. 중간에 세 번 끊겼고 에폭마다 저장한 ckpt 에서 같은 명령으로 이어 학습함)
 """
 import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # 스레드 데이터 병렬을 쓰므로 BLAS 는 1개
@@ -77,6 +87,16 @@ ARCH = {
              ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",),
              ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("pool",),
              ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # (12/13 #60) c3x4 의 채널을 5배 (160/320/640): 4배까지 넓힐수록 좋아졌고, float16 저장이면 30MB 안 (약 22MB)
+    "c3x5": [("conv", 160), ("bn",), ("relu",), ("conv", 160), ("bn",), ("relu",), ("pool",),
+             ("conv", 320), ("bn",), ("relu",), ("conv", 320), ("bn",), ("relu",), ("pool",),
+             ("conv", 640), ("bn",), ("relu",), ("conv", 640), ("bn",), ("relu",), ("pool",),
+             ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
+    # (12/14 #63) c3x4 를 깊게: 블록마다 합성곱 3개 (폭은 4배 그대로). 파라미터 약 1,096만, float16 약 22MB
+    "c3x4deep": [("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",),
+                 ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",),
+                 ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("conv", 512), ("bn",), ("relu",), ("pool",),
+                 ("flat",), ("drop", 0.4), ("fc", 256), ("bn",), ("relu",), ("drop", 0.3), ("fc", 30)],
     # (12/13 #56) c3x4 + MixStyle (첫째·둘째 블록 뒤, 확률 0.5): 처음 보는 폰트 스타일 대응. 예측 때는 c3x4 와 같은 계산, 크기 같음
     "c3x4m": [("conv", 128), ("bn",), ("relu",), ("conv", 128), ("bn",), ("relu",), ("pool",), ("mix", 0.5),
               ("conv", 256), ("bn",), ("relu",), ("conv", 256), ("bn",), ("relu",), ("pool",), ("mix", 0.5),
@@ -103,6 +123,15 @@ CFG = dict(arch="c3", epochs=40, batch=128, shards=8, lr=2e-3, wd=5e-4, smooth=0
            prep_slant=0, prep_aspect=0.0, prep_dethin=0, prep_stroke=0, prep_wnorm=0.0, prep_skel=0, ft_epochs=0, ft_scale=0.5,
            ckpt=1,   # (12/12) 1 = 에폭마다 tmp/runs/이름/ckpt.pkl 저장, 같은 이름으로 다시 실행하면 이어서 학습
            # split: holdout=1 일 때 쓸 분할 파일 tmp/{split}.npz. "style_split" = 필체 묶음 떼어 내기 (near 대응)
+           # (12/13 #61) Mixup/CutMix: 조각(16장)마다 mix_p 확률로 섞음, λ~Beta(mix_alpha), 그중 cutmix_p 는 CutMix. 0 이면 끔 (예전과 같음)
+           mix_p=0.0, mix_alpha=0.2, cutmix_p=0.5,
+           # (12/13 #62) ema_ramp=1: 예전 식 d=min(ema,(1+t)/(10+t)) / 0: 처음부터 d=ema (설정값을 실제로 씀)
+           ema_ramp=1,
+           # (12/14 #64) 자기 증류: teacher = 선생 model.pkl 경로 (ROOT 기준, "" 이면 끔). 손실 = (1−kd_alpha)·CE(정답) + kd_alpha·T²·KL(선생‖학생, 온도 kd_T)
+           teacher="", kd_alpha=0.5, kd_T=2.0,
+           # (12/15 #67) init = 시작 가중치 model.pkl 경로 (ROOT 기준, "" 이면 무작위 초기화). 이어서 더 학습(웜 리스타트)용:
+           #   가중치(EMA 평균 가중치, BN 이동평균 포함)만 가져오고 AdamW 상태·학습률 일정·EMA 는 새로 시작 (epochs·lr 은 이번 실행 값)
+           init="",
            split="val_split", **{f"aug_{k}": v for k, v in AUG.items()})
 
 
@@ -125,6 +154,67 @@ def aug_for_epoch(aug, cfg, ep):
 _inp = lambda a: a[..., None] if a.ndim == 3 else a   # (#43) [N,S,S] → [N,S,S,1], 2채널 [N,S,S,2] 는 그대로
 
 
+def mix_batch(x, y, seed, cfg, xp=np):
+    """(12/13 #61) Mixup/CutMix. 반환 (x, 섞을 상대 라벨 또는 None, λ). mix_p=0 이면 난수를 쓰지 않고 그대로 돌려줌 (예전 결과 그대로).
+    Mixup: x = λ·x + (1−λ)·x[perm]. CutMix: 무작위 네모(넓이 약 1−λ)를 x[perm] 의 같은 자리로 바꾸고 λ 를 실제 넓이로 고침.
+    손실은 λ·CE(정답) + (1−λ)·CE(상대 정답). 섞기용 난수는 드롭아웃 난수와 따로 (seed+7919)."""
+    if cfg["mix_p"] <= 0:
+        return x, None, 1.0
+    r = np.random.default_rng(int(seed) + 7919)
+    if r.random() >= cfg["mix_p"]:
+        return x, None, 1.0
+    n = len(x); pm = r.permutation(n); lam = float(r.beta(cfg["mix_alpha"], cfg["mix_alpha"]))
+    x2 = x[xp.asarray(pm)]
+    if r.random() < cfg["cutmix_p"]:
+        H, W = x.shape[1], x.shape[2]; h, w = int(H * np.sqrt(1 - lam)), int(W * np.sqrt(1 - lam))
+        cy, cx = int(r.integers(0, H)), int(r.integers(0, W))
+        y0, y1, x0, x1 = max(cy - h // 2, 0), min(cy + h - h // 2, H), max(cx - w // 2, 0), min(cx + w - w // 2, W)
+        x = x.copy(); x[:, y0:y1, x0:x1] = x2[:, y0:y1, x0:x1]; lam = 1 - (y1 - y0) * (x1 - x0) / (H * W)
+    else:
+        x = (lam * x + (1 - lam) * x2).astype(x.dtype)
+    return x, y[xp.asarray(pm)], lam
+
+
+def mixed_ce(lo, y, y2, lam, smooth):
+    """(12/13 #61) 섞은 배치의 손실·기울기: λ·CE(y) + (1−λ)·CE(y2). y2 가 None 이면 보통 손실."""
+    if y2 is None:
+        return softmax_ce(lo, y, smooth)
+    l1, d1 = softmax_ce(lo, y, smooth); l2, d2 = softmax_ce(lo, y2, smooth)
+    return lam * l1 + (1 - lam) * l2, lam * d1 + (1 - lam) * d2
+
+
+def distill_ce(lo, y, smooth, tlo, alpha, T):
+    """(12/14 #64) 자기 증류 손실·기울기. 반환 (손실, dL/dlo).
+    (1−α)·CE(정답, 라벨 스무딩) + α·T²·KL(p_t ‖ p_s), p = softmax(logit / T). 선생 logit tlo 는 상수.
+    KL 항의 기울기 = α·T·(p_s − p_t) / N  (T² 를 곱해 두면 온도와 상관없이 기울기 크기가 비슷해짐, Hinton 2015)."""
+    import nn as _nn; xp = _nn.np                       # GPU 판에서는 cupy
+    l1, d1 = softmax_ce(lo, y, smooth)
+    def sm(z):
+        z = z / T; z = z - z.max(1, keepdims=True); e = xp.exp(z); return e / e.sum(1, keepdims=True)
+    ps, pt = sm(lo), sm(tlo); n = lo.shape[0]
+    kd = T * T * (pt * (xp.log(pt + 1e-12) - xp.log(ps + 1e-12))).sum() / n
+    return (1 - alpha) * l1 + alpha * kd, (1 - alpha) * d1 + alpha * T * (ps - pt) / n
+
+
+def load_teacher(cfg, S, R, xp=np):
+    """(12/14 #64) 선생 모델 (spec, params) 읽기. 전처리 설정(S, R)이 학생과 같아야 같은 입력을 씀. float16 이면 float32 로."""
+    if not cfg["teacher"]:
+        return None
+    tm = pickle.load(open(os.path.join(ROOT, cfg["teacher"]), "rb"))
+    assert tm["S"] == S and abs(tm["R"] - R) < 1e-9, "선생 모델의 전처리 크기가 다름"
+    return tm["spec"], {k: xp.asarray(v.astype(np.float32)) for k, v in tm["params"].items()}
+
+
+def load_init(cfg, spec, S, R):
+    """(12/15 #67) 시작 가중치 읽기. 구조(spec)·전처리 크기(S, R)가 같아야 함. float16 저장본이면 float32 로. 없으면 None."""
+    if not cfg["init"]:
+        return None
+    im = pickle.load(open(os.path.join(ROOT, cfg["init"]), "rb"))
+    assert [tuple(l) for l in im["spec"]] == [tuple(l) for l in spec], "시작 모델의 구조가 다름"
+    assert im["S"] == S and abs(im["R"] - R) < 1e-9, "시작 모델의 전처리 크기가 다름"
+    return {k: np.asarray(v, dtype=np.float32) for k, v in im["params"].items()}
+
+
 def logits(spec, p, X, bs=500):
     return np.concatenate([forward(spec, p, _inp(X[s:s + bs])) for s in range(0, len(X), bs)])
 
@@ -138,7 +228,7 @@ def main():
     # (12/12) 이어하기: 에폭마다 ckpt.pkl 에 학습 상태를 저장. 같은 이름으로 다시 실행하면 거기서부터 이어서 학습.
     ckpt_path = os.path.join(out, "ckpt.pkl")
     ck = pickle.load(open(ckpt_path, "rb")) if os.path.exists(ckpt_path) else None
-    if ck is not None and ck["cfg"] != cfg:
+    if ck is not None and (any(cfg.get(k) != v for k, v in ck["cfg"].items()) or any(cfg[k] != CFG[k] for k in cfg if k not in ck["cfg"])):   # (12/13) 그 뒤 추가된 설정은 기본값이면 같다고 봄
         raise SystemExit("ckpt.pkl 의 설정이 지금 인자와 다름 → 이어하지 않음")
     logf = open(os.path.join(out, "log.txt"), "a" if ck else "w", encoding="utf-8")
     def log(s):
@@ -166,7 +256,12 @@ def main():
     # 증강을 끈 실험(#3)에서는 전처리만 한 이미지를 매 에폭 그대로 쓴다
     Ptr_clean = preprocess(Xtr, S, R, **PK) if not cfg["aug"] else None
     spec = ARCH[cfg["arch"]]
+    TEA = load_teacher(cfg, S, R)   # (#64) 자기 증류 선생 (없으면 None)
     p = init_params(spec, (S, S, 2 if PK["skel"] else 1), rng)
+    P0 = load_init(cfg, spec, S, R)   # (#67) 시작 가중치 (init 이 "" 면 None → 무작위 초기화 그대로)
+    if P0 is not None:
+        assert set(P0) == set(p) and all(P0[k].shape == p[k].shape for k in p), "시작 모델의 가중치 모양이 다름"
+        p = P0
     opt = AdamW(p, lr=cfg["lr"], wd=cfg["wd"])
     N = len(ytr); steps = cfg["epochs"] * ((N + cfg["batch"] - 1) // cfg["batch"]); step = 0
     pool = ThreadPoolExecutor(cfg["shards"])
@@ -192,8 +287,12 @@ def main():
             # 8개 기울기를 그냥 더했을 때 "배치 128장 전체의 평균 기울기" 가 된다.
             def job(k):
                 r = np.random.default_rng(rng_seeds[k]); c = {}; sb = parts[k]
-                lo = forward(spec, p, _inp(P[sb]), train=True, rng=r, cache=c)
-                loss, d = softmax_ce(lo, ytr[sb], cfg["smooth"])
+                xb, y2, lam = mix_batch(P[sb], ytr[sb], rng_seeds[k], cfg)   # (#61) mix_p=0 이면 P[sb] 그대로
+                lo = forward(spec, p, _inp(xb), train=True, rng=r, cache=c)
+                if TEA is None:
+                    loss, d = mixed_ce(lo, ytr[sb], y2, lam, cfg["smooth"])
+                else:   # (#64) 같은 입력에 선생 모델 (예측 모드) 의 logit
+                    loss, d = distill_ce(lo, ytr[sb], cfg["smooth"], forward(TEA[0], TEA[1], _inp(xb)), cfg["kd_alpha"], cfg["kd_T"])
                 return c, backward(spec, p, c, d.astype(np.float32) * (len(sb) / len(bi))), loss * len(sb), (lo.argmax(1) == ytr[sb]).sum()
             rng_seeds = rng.integers(0, 2**31, len(parts))   # 조각별 드롭아웃 난수 시드 (재현 가능하게)
             res = list(pool.map(job, range(len(parts))))     # 8개 스레드 동시 실행, 결과는 조각 순서대로
@@ -204,7 +303,7 @@ def main():
             #   d = min(ema, (1+t)/(10+t)) → 처음엔 d 가 작아 현재 가중치를 빨리 따라가고, 점점 ema(0.999)로.
             #   BN 이동평균(rm·rv)은 update_bn 이 p 안에서 갱신하므로 E 에도 같이 평균된다.
             if cfg["ema"] > 0:
-                d = min(cfg["ema"], (1 + step) / (10 + step))
+                d = min(cfg["ema"], (1 + step) / (10 + step)) if cfg["ema_ramp"] else cfg["ema"]   # (#62) ema_ramp=0 이면 처음부터 설정값
                 E = {k: v.copy() for k, v in p.items()} if E is None else {k: (d * E[k] + (1 - d) * p[k]).astype(p[k].dtype) for k in p}
             loss = sum(r[2] for r in res) / len(bi); correct = sum(r[3] for r in res)
             tl += loss * len(bi); tc += correct
